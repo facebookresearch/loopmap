@@ -1,9 +1,7 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/logo_dark.png">
-  <img src="assets/logo.png" width="380" alt="LoopMap">
-</picture>
+<img src="assets/logo.png#gh-light-mode-only" width="380" alt="LoopMap">
+<img src="assets/logo_dark.png#gh-dark-mode-only" width="380" alt="LoopMap">
 
 <h3>Structure-from-Motion by Looping a Feedforward Transformer</h3>
 
@@ -31,10 +29,8 @@
 </div>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/highlights_dark.png">
-    <img src="assets/highlights.png" width="100%" alt="LoopMap beats every optimization-based and feedforward baseline across TDX, long sequences, dense geometry, and SLAM">
-  </picture>
+  <img src="assets/highlights.png#gh-light-mode-only" width="100%" alt="LoopMap beats every optimization-based and feedforward baseline across TDX, long sequences, dense geometry, and SLAM">
+  <img src="assets/highlights_dark.png#gh-dark-mode-only" width="100%" alt="LoopMap beats every optimization-based and feedforward baseline across TDX, long sequences, dense geometry, and SLAM">
 </p>
 
 <p align="center">
