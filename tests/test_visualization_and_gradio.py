@@ -106,9 +106,7 @@ def test_non_edge_masks_drop_only_depth_discontinuities() -> None:
     depth = np.where(u < width // 2, 1.0, 2.0).astype(np.float32)
     identity = np.eye(4, dtype=np.float32)[None]
     keep = non_edge_masks((rays * depth[..., None])[None], identity)[0]
-    distance = np.minimum(
-        np.abs(u - (width // 2 - 1)), np.abs(u - width // 2)
-    )
+    distance = np.minimum(np.abs(u - (width // 2 - 1)), np.abs(u - width // 2))
     assert not keep.all() and keep[distance > 2].all()
     assert (distance[~keep] <= 2).all()
     assert non_edge_masks(rays[None], identity).all()
@@ -519,7 +517,8 @@ def test_gradio_mixed_aspect_and_friendly_errors(tmp_path: Path) -> None:
         True,
         False,
         False,
-        False, False,
+        False,
+        False,
         stretch_mixed_aspect=True,
     )
     assert Path(npz).is_file() and Path(glb).is_file() and "2 images" in log
@@ -606,7 +605,8 @@ def test_gradio_render_rejects_path_traversal_and_bad_frames(
             True,
             False,
             False,
-            False, False,
+            False,
+            False,
         )
     for bad_pass in ("../K_stop", "K_stop/../evil", "foo"):
         with pytest.raises(gr.Error, match="Invalid reconstruction pass"):
@@ -639,7 +639,8 @@ def test_gradio_render_rejects_path_traversal_and_bad_frames(
             True,
             False,
             False,
-            False, False,
+            False,
+            False,
         )
 
 
@@ -723,7 +724,8 @@ def test_gradio_slam_exports_decoded_steps_and_uploads(
         True,
         False,
         False,
-        False, False,
+        False,
+        False,
     )
     result_dir = Path(outputs[6])
     summary = json.loads((result_dir / "summary.json").read_text("utf-8"))
@@ -784,7 +786,8 @@ def test_gradio_slam_exports_decoded_steps_and_uploads(
             True,
             False,
             False,
-            False, False,
+            False,
+            False,
         )
 
     # Video upload in SLAM mode skips Reconstruction PNG extraction until
