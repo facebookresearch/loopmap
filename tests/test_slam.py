@@ -581,7 +581,7 @@ def test_gradio_slam_mode_on_images_and_video(tmp_path: Path) -> None:
     outputs = demo.run_mode(
         demo.SLAM_MODE, run_dir, 2, "1",
         10, demo.DEFAULT_TOKEN_BUDGET, 4, 0, 0, False,
-        True, False, False, False, cutoff=0.0,
+        True, False, False, False, False, cutoff=0.0,
     )  # fmt: skip
     viewer, npz, glb, log, passes, frames, result_dir, tum, gallery = outputs
     # Inputs shows the keyframes actually used, captioned with their frames.
@@ -605,18 +605,18 @@ def test_gradio_slam_mode_on_images_and_video(tmp_path: Path) -> None:
     assert "trajectory" in trimesh.load(glb).geometry
     # The other pass and the camera toggle re-render from the SLAM folder.
     _, _, glb_k1 = demo.render(
-        result_dir, "K1", "All", True, False, False, False
+        result_dir, "K1", "All", True, False, False, False, False
     )
     assert "trajectory" in trimesh.load(glb_k1).geometry
     _, _, glb_plain = demo.render(
-        result_dir, "K1", "All", False, False, False, False
+        result_dir, "K1", "All", False, False, False, False, False
     )
     assert "trajectory" not in trimesh.load(glb_plain).geometry
 
     # Reconstruction mode on the same uploads still reads the run folder.
     outputs = demo.run_mode(
         demo.RECONSTRUCTION_MODE, run_dir, 2, "",
-        10, 0, 0, 0, 0, False, True, False, False, False, cutoff=1e9,
+        10, 0, 0, 0, 0, False, True, False, False, False, False, cutoff=1e9,
     )  # fmt: skip
     assert outputs[6] == run_dir and outputs[7] is None
     assert len(outputs[8]) == 17  # Reconstruction mode: the uploaded images
@@ -647,7 +647,7 @@ def test_gradio_slam_mode_on_images_and_video(tmp_path: Path) -> None:
     assert len(switched_gallery) == 3 and "3 images ready" in switched_message
     outputs = demo.run_mode(
         demo.SLAM_MODE, run_dir, 2, "",
-        0, 0, 0, 3, 0, False, True, False, False, False, cutoff=0.0,
+        0, 0, 0, 3, 0, False, True, False, False, False, False, cutoff=0.0,
     )  # fmt: skip
     log = outputs[3]
     assert "25 frames (video, 12 Hz)" in log and "stride 4" in log

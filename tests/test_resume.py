@@ -212,10 +212,10 @@ def test_gradio_continue_the_loop_in_both_modes(tmp_path) -> None:
     run_dir, _, _, _ = demo.handle_uploads_and_reset(frames, None, 1.0)
     demo.run_mode(
         demo.RECONSTRUCTION_MODE, run_dir, 2, "",
-        10, 0, 0, 0, 0, False, True, False, False, False, cutoff=1e9,
+        10, 0, 0, 0, 0, False, True, False, False, False, False, cutoff=1e9,
     )  # fmt: skip
     _, npz4, _, log4, passes4, _, tum = demo.continue_loop(
-        run_dir, 2, True, False, False, False
+        run_dir, 2, True, False, False, False, False
     )
     assert (
         npz4.endswith("K4.npz") and "from pass 2 to 4" in log4 and tum is None
@@ -223,7 +223,7 @@ def test_gradio_continue_the_loop_in_both_modes(tmp_path) -> None:
     assert passes4["choices"] == ["K_stop (pass 2)", "K4"]
     demo.STATES.clear()
     _, npz5, _, _, _, _, _ = demo.continue_loop(
-        run_dir, 1, True, False, False, False
+        run_dir, 1, True, False, False, False, False
     )
     images = load_images(
         sorted((Path(run_dir) / "images").iterdir()), long_side=64
@@ -245,11 +245,11 @@ def test_gradio_continue_the_loop_in_both_modes(tmp_path) -> None:
     run_dir, _, _, _ = demo.handle_uploads_and_reset(frames, None, 1.0)
     outputs = demo.run_mode(
         demo.SLAM_MODE, run_dir, 2, "",
-        10, 0, 3, 0, 0, False, True, False, False, False, cutoff=0.0,
+        10, 0, 3, 0, 0, False, True, False, False, False, False, cutoff=0.0,
     )  # fmt: skip
     result_dir = outputs[6]
     _, _, _, log, passes, _, tum = demo.continue_loop(
-        result_dir, 3, True, False, False, False
+        result_dir, 3, True, False, False, False, False
     )
     assert passes["choices"] == ["K_stop (pass 5)", "K2"]
     assert passes["value"] == "K_stop (pass 5)" and tum.endswith(

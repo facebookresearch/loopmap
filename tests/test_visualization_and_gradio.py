@@ -10,6 +10,9 @@ Summary of tests in this file:
 - test_select_points_filters_masks_frames_and_background: keep masks (sky), the
   optional confidence percentile, frame choice, background filters and the point
   cap select the expected points and colors.
+- test_non_edge_masks_drop_only_depth_discontinuities: on two fronto-parallel
+  planes (depths 1 and 2) split down the middle, only pixels within 2 px of
+  the depth jump are edges; a single plane has none.
 - test_point_selection_validation_and_chunked_order: chunked selection retains
   seeded order; nonfinite data and mismatched image grids are handled.
 - test_frustum_includes_skew_and_rejects_mismatched_cameras: skew changes
@@ -59,6 +62,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from loopmap.utils.edges import non_edge_masks
 from loopmap.utils.sky import non_sky_mask_from_response, run_skyseg
 from loopmap.utils.visualization import (
     frustum_vertices_camera,
@@ -90,6 +94,24 @@ def test_select_points_filters_masks_frames_and_background() -> None:
         == 46
     )
     assert len(select_points(points, images, max_points=10)[0]) == 10
+
+
+def test_non_edge_masks_drop_only_depth_discontinuities() -> None:
+    height, width, focal = 16, 20, 20.0
+    v, u = np.mgrid[:height, :width].astype(np.float32)
+    rays = np.stack(
+        [(u - width / 2) / focal, (v - height / 2) / focal, np.ones_like(u)],
+        axis=-1,
+    )
+    depth = np.where(u < width // 2, 1.0, 2.0).astype(np.float32)
+    identity = np.eye(4, dtype=np.float32)[None]
+    keep = non_edge_masks((rays * depth[..., None])[None], identity)[0]
+    distance = np.minimum(
+        np.abs(u - (width // 2 - 1)), np.abs(u - width // 2)
+    )
+    assert not keep.all() and keep[distance > 2].all()
+    assert (distance[~keep] <= 2).all()
+    assert non_edge_masks(rays[None], identity).all()
 
 
 def test_point_selection_validation_and_chunked_order() -> None:
@@ -275,7 +297,7 @@ def test_gradio_callbacks_run_the_loop_and_render(tmp_path: Path) -> None:
     run_dir, gallery, message = demo.handle_uploads(uploads, None, 1.0)
     assert len(gallery) == 3 and "3 images" in message
     viewer, npz, glb, log, pass_update, frame_update = demo.reconstruct(
-        run_dir, 3, "1", 1e9, 1, True, True, False, False
+        run_dir, 3, "1", 1e9, 1, True, True, False, False, False
     )
     assert (
         Path(glb).exists()
@@ -299,19 +321,36 @@ def test_gradio_callbacks_run_the_loop_and_render(tmp_path: Path) -> None:
         return len(trimesh.load(glb_path).geometry["points"].vertices)
 
     full = point_count(
-        demo.render(run_dir, "K1", "All", False, False, False, False)[2]
+        demo.render(run_dir, "K1", "All", False, False, False, False, False)[2]
     )
     no_sky = point_count(
-        demo.render(run_dir, "K1", "All", False, True, False, False)[2]
+        demo.render(run_dir, "K1", "All", False, True, False, False, False)[2]
     )
     assert no_sky == full // 2
-    demo.render(run_dir, "K_stop (pass 2)", "1: 1.png", True, True, True, True)
+    demo.render(
+        run_dir,
+        "K_stop (pass 2)",
+        "1: 1.png",
+        True,
+        True,
+        True,
+        True,
+        False,
+    )
     assert StubSky.calls == 1 and (Path(run_dir) / "non_sky_masks.npy").exists()
     from urllib.parse import unquote
 
     def export_path(format_name: str, mask_sky: bool = True) -> Path:
         markup = demo.export_result(
-            run_dir, "K1", format_name, "All", False, mask_sky, False, False
+            run_dir,
+            "K1",
+            format_name,
+            "All",
+            False,
+            mask_sky,
+            False,
+            False,
+            False,
         )
         assert markup.startswith('<a href="./gradio_api/file=')
         return Path(unquote(markup.split("file=", 1)[1].split('"', 1)[0]))
@@ -331,7 +370,7 @@ def test_gradio_callbacks_run_the_loop_and_render(tmp_path: Path) -> None:
     # is the identity).
     single_dir, _, _ = demo.handle_uploads(uploads[:1], None, 1.0)
     _, single_npz, _, single_log, _, _ = demo.reconstruct(
-        single_dir, 2, "", 1e9, 1, True, False, False, False
+        single_dir, 2, "", 1e9, 1, True, False, False, False, False
     )
     assert "1 images" in single_log
     with np.load(single_npz) as arrays:
@@ -353,7 +392,17 @@ def test_gradio_callbacks_run_the_loop_and_render(tmp_path: Path) -> None:
 
     all_dir, _, _ = demo.handle_uploads(uploads, None, 1.0)
     viewer, npz, glb, log, pass_update, _ = demo.reconstruct(
-        all_dir, 4, "2", 0.0, 1, True, False, False, False, decode_all=True
+        all_dir,
+        4,
+        "2",
+        0.0,
+        1,
+        True,
+        False,
+        False,
+        False,
+        False,
+        decode_all=True,
     )
     assert "K_stop = 4" in log and pass_update["choices"] == [
         "K_stop (pass 4)",
@@ -382,13 +431,13 @@ def test_gradio_callbacks_run_the_loop_and_render(tmp_path: Path) -> None:
         np.testing.assert_allclose(origin, origins[0], atol=1e-6)
     # Choosing another pass opens the viewer there (GLBs reused).
     viewer_k2, _, _ = demo.render(
-        all_dir, "K2", "All", True, False, False, False
+        all_dir, "K2", "All", True, False, False, False, False
     )
     assert viewer_steps(viewer_k2)[1] == 1
     # Continuing with "Decode all passes" saves every new pass without
     # duplicating K_stop.
     viewer, npz, _, log, pass_update, _, _ = demo.continue_loop(
-        all_dir, 2, True, False, False, False, True
+        all_dir, 2, True, False, False, False, False, True
     )
     assert npz.endswith("K_stop.npz") and pass_update["choices"] == [
         "K_stop (pass 6)",
@@ -444,7 +493,18 @@ def test_gradio_mixed_aspect_and_friendly_errors(tmp_path: Path) -> None:
     ]
     run_dir, _, _ = demo.handle_uploads(uploads, None, 1.0)
     with pytest.raises(gr.Error) as exc_info:
-        demo.reconstruct(run_dir, 2, "", 1e9, 1, True, False, False, False)
+        demo.reconstruct(
+            run_dir,
+            2,
+            "",
+            1e9,
+            1,
+            True,
+            False,
+            False,
+            False,
+            False,
+        )
     message = str(exc_info.value)
     assert "portrait.png" in message
     assert str(tmp_path) not in message
@@ -459,7 +519,7 @@ def test_gradio_mixed_aspect_and_friendly_errors(tmp_path: Path) -> None:
         True,
         False,
         False,
-        False,
+        False, False,
         stretch_mixed_aspect=True,
     )
     assert Path(npz).is_file() and Path(glb).is_file() and "2 images" in log
@@ -468,7 +528,18 @@ def test_gradio_mixed_aspect_and_friendly_errors(tmp_path: Path) -> None:
     corrupt.write_bytes(b"not a valid image")
     bad_dir, _, _ = demo.handle_uploads([str(corrupt)], None, 1.0)
     with pytest.raises(gr.Error) as bad_exc:
-        demo.reconstruct(bad_dir, 2, "", 1e9, 1, True, False, False, False)
+        demo.reconstruct(
+            bad_dir,
+            2,
+            "",
+            1e9,
+            1,
+            True,
+            False,
+            False,
+            False,
+            False,
+        )
     assert demo.ARGS.workdir not in str(bad_exc.value)
     assert str(tmp_path) not in str(bad_exc.value)
 
@@ -483,7 +554,7 @@ def test_gradio_continue_loop_primary_none_and_atomic_k_stop(
         _save_image(tmp_path / f"img_{i}.png", (40, 64), i) for i in range(2)
     ]
     run_dir, _, _ = demo.handle_uploads(uploads, None, 1.0)
-    demo.reconstruct(run_dir, 2, "", 0.0, 1, True, False, False, False)
+    demo.reconstruct(run_dir, 2, "", 0.0, 1, True, False, False, False, False)
     # Simulate an evicted state where recomputing the initial passes now fires
     # the stopping rule at pass 2, so the resumed loop returns primary=None.
     demo.STATES.clear()
@@ -494,7 +565,7 @@ def test_gradio_continue_loop_primary_none_and_atomic_k_stop(
     summary_path.write_text(json.dumps(summary), encoding="utf-8")
 
     _, npz, _, log, pass_update, _, _ = demo.continue_loop(
-        run_dir, 2, True, False, False, False
+        run_dir, 2, True, False, False, False, False
     )
     assert Path(run_dir, "K_stop.npz").is_file()
     assert not (Path(run_dir) / "K2.npz").exists()
@@ -514,11 +585,18 @@ def test_gradio_render_rejects_path_traversal_and_bad_frames(
         _save_image(tmp_path / f"v_{i}.png", (40, 64), i) for i in range(2)
     ]
     run_dir, _, _ = demo.handle_uploads(uploads, None, 1.0)
-    demo.reconstruct(run_dir, 2, "", 1e9, 1, True, False, False, False)
+    demo.reconstruct(run_dir, 2, "", 1e9, 1, True, False, False, False, False)
 
     with pytest.raises(gr.Error, match="Invalid reconstruction directory"):
         demo.render(
-            str(tmp_path), "K_stop (pass 2)", "All", True, False, False, False
+            str(tmp_path),
+            "K_stop (pass 2)",
+            "All",
+            True,
+            False,
+            False,
+            False,
+            False,
         )
     with pytest.raises(gr.Error, match="Invalid reconstruction directory"):
         demo.render(
@@ -528,14 +606,30 @@ def test_gradio_render_rejects_path_traversal_and_bad_frames(
             True,
             False,
             False,
-            False,
+            False, False,
         )
     for bad_pass in ("../K_stop", "K_stop/../evil", "foo"):
         with pytest.raises(gr.Error, match="Invalid reconstruction pass"):
-            demo.render(run_dir, bad_pass, "All", True, False, False, False)
+            demo.render(
+                run_dir,
+                bad_pass,
+                "All",
+                True,
+                False,
+                False,
+                False,
+                False,
+            )
     with pytest.raises(gr.Error, match="Invalid frame selection"):
         demo.render(
-            run_dir, "K_stop (pass 2)", "bad: frame", True, False, False, False
+            run_dir,
+            "K_stop (pass 2)",
+            "bad: frame",
+            True,
+            False,
+            False,
+            False,
+            False,
         )
     with pytest.raises(gr.Error, match="out of range"):
         demo.render(
@@ -545,7 +639,7 @@ def test_gradio_render_rejects_path_traversal_and_bad_frames(
             True,
             False,
             False,
-            False,
+            False, False,
         )
 
 
@@ -629,7 +723,7 @@ def test_gradio_slam_exports_decoded_steps_and_uploads(
         True,
         False,
         False,
-        False,
+        False, False,
     )
     result_dir = Path(outputs[6])
     summary = json.loads((result_dir / "summary.json").read_text("utf-8"))
@@ -637,7 +731,15 @@ def test_gradio_slam_exports_decoded_steps_and_uploads(
 
     def export_file(pass_choice: str, fmt: str) -> Path:
         link = demo.export_result(
-            str(result_dir), pass_choice, fmt, "All", True, False, False, False
+            str(result_dir),
+            pass_choice,
+            fmt,
+            "All",
+            True,
+            False,
+            False,
+            False,
+            False,
         )
         return Path(unquote(link.split("file=", 1)[1].split('"', 1)[0]))
 
@@ -662,7 +764,18 @@ def test_gradio_slam_exports_decoded_steps_and_uploads(
         demo.EXPORT_FORMATS
     )
     with pytest.raises(gr.Error, match="requires a SLAM reconstruction"):
-        demo.reconstruct(dup_dir, 2, "", 1e9, 1, True, False, False, False)
+        demo.reconstruct(
+            dup_dir,
+            2,
+            "",
+            1e9,
+            1,
+            True,
+            False,
+            False,
+            False,
+            False,
+        )
         demo.export_result(
             dup_dir,
             "K_stop (pass 2)",
@@ -671,7 +784,7 @@ def test_gradio_slam_exports_decoded_steps_and_uploads(
             True,
             False,
             False,
-            False,
+            False, False,
         )
 
     # Video upload in SLAM mode skips Reconstruction PNG extraction until
