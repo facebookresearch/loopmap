@@ -82,6 +82,7 @@ from loopmap.slam import (
     write_tum_trajectory,
 )
 from loopmap.utils.colmap import write_colmap_zip
+from loopmap.utils.edges import non_edge_masks
 from loopmap.utils.sky import SkySegmenter
 from loopmap.utils.visualization import (
     FRUSTUM_RGBA,
@@ -474,6 +475,35 @@ def non_sky_masks(run: Path, images: np.ndarray) -> np.ndarray | None:
         return masks
 
 
+def cached_non_edge_masks(
+    source: Path,
+    points: np.ndarray,
+    camera_to_world: np.ndarray,
+    frames: list[int] | None = None,
+) -> np.ndarray:
+    """Cached ``(V, H, W)`` non-edge masks for one saved pass (invalidated on
+    ``.npz`` rewrite). When uncached and restricted to ``frames``, computes
+    only those views without writing a partial cache."""
+    run = source.parent
+    with _run_lock(run):
+        version = source.stat().st_mtime_ns
+        cache = run / f"non_edge_masks_{source.stem}_{version}.npy"
+        if cache.is_file():
+            return np.load(cache)
+        if frames is not None:
+            masks = np.ones(points.shape[:-1], dtype=bool)
+            masks[frames] = non_edge_masks(
+                points[frames], camera_to_world[frames]
+            )
+            return masks
+        for stale in run.glob(f"non_edge_masks_{source.stem}_*.npy"):
+            if stale != cache:
+                stale.unlink(missing_ok=True)
+        masks = non_edge_masks(points, camera_to_world)
+        _atomic_save_npy(cache, masks)
+        return masks
+
+
 def _file_path(item) -> str:
     return (
         item
@@ -683,6 +713,7 @@ def render(
     mask_sky: bool,
     filter_black: bool,
     filter_white: bool,
+    filter_edges: bool,
 ):
     """Write one GLB per decoded pass for the display filters and return the
     viewer (opened on the chosen pass; its K slider steps through all of
@@ -724,6 +755,7 @@ def render(
                     bool(mask_sky),
                     bool(filter_black),
                     bool(filter_white),
+                    bool(filter_edges),
                     max_points,
                     [
                         (step, path.name, path.stat().st_mtime_ns)
@@ -744,6 +776,14 @@ def render(
             if frames is not None and frames[0] >= data["points"].shape[0]:
                 raise gr.Error("Selected frame is out of range.")
             keep_mask = non_sky_masks(run, data["images"]) if mask_sky else None
+            if filter_edges:
+                edges = cached_non_edge_masks(
+                    path,
+                    data["points"],
+                    data["camera_to_world"],
+                    frames=frames,
+                )
+                keep_mask = edges if keep_mask is None else keep_mask & edges
             points, colors = select_points(
                 data["points"],
                 data["images"],
@@ -756,6 +796,7 @@ def render(
             return data, points, colors
 
         steps = []
+        stop_selected = None
         for step, path in passes.items():
             glb = run / f"scene_K{step}_{key}.glb"
             label = f"K = {step}" + (" (K_stop)" if step == stop_pass else "")
@@ -763,7 +804,8 @@ def render(
             if glb.exists():
                 continue
             if not shared:
-                _, reference, _ = selected(stop_npz)
+                stop_selected = selected(stop_npz)
+                _, reference, _ = stop_selected
                 center = (
                     np.median(reference, axis=0)
                     if len(reference)
@@ -781,7 +823,11 @@ def render(
                 shared.update(
                     center=center, camera_scale=0.1 * max(extent, 1e-6)
                 )
-            data, points, colors = selected(path)
+            if path == stop_npz and stop_selected is not None:
+                data, points, colors = stop_selected
+                stop_selected = None
+            else:
+                data, points, colors = selected(path)
             cameras = (
                 (
                     data["camera_to_world"],
@@ -822,9 +868,13 @@ def _export_colmap(
     mask_sky: bool,
     filter_black: bool,
     filter_white: bool,
+    filter_edges: bool,
 ) -> Path:
     run = source.parent
-    filters = f"{int(mask_sky)}{int(filter_black)}{int(filter_white)}"
+    filters = "".join(
+        str(int(option))
+        for option in (mask_sky, filter_black, filter_white, filter_edges)
+    )
     with _run_lock(run):
         version = source.stat().st_mtime_ns
         output = run / f"colmap_v2_{source.stem}_{filters}_{version}.zip"
@@ -834,15 +884,21 @@ def _export_colmap(
                 np.load(source, allow_pickle=False) as data,
             ):
                 images = data["images"]
+                keep_mask = non_sky_masks(run, images) if mask_sky else None
+                if filter_edges:
+                    edges = cached_non_edge_masks(
+                        source, data["points"], data["camera_to_world"]
+                    )
+                    keep_mask = (
+                        edges if keep_mask is None else keep_mask & edges
+                    )
                 write_colmap_zip(
                     tmp_path,
                     camera_to_world=data["camera_to_world"],
                     intrinsics=data["intrinsics"],
                     points=data["points"],
                     images=images,
-                    keep_mask=(
-                        non_sky_masks(run, images) if mask_sky else None
-                    ),
+                    keep_mask=keep_mask,
                     filter_black=filter_black,
                     filter_white=filter_white,
                 )
@@ -895,6 +951,7 @@ def export_result(
     mask_sky: bool,
     filter_black: bool,
     filter_white: bool,
+    filter_edges: bool,
 ) -> str:
     """Prepare one export and return a browser-origin-relative download link."""
     import gradio as gr
@@ -916,12 +973,15 @@ def export_result(
             mask_sky,
             filter_black,
             filter_white,
+            filter_edges,
         )
         if glb is None:
             raise gr.Error("There is no scene for the selected pass.")
         output = Path(glb)
     elif export_format == "colmap":
-        output = _export_colmap(source, mask_sky, filter_black, filter_white)
+        output = _export_colmap(
+            source, mask_sky, filter_black, filter_white, filter_edges
+        )
     elif export_format == "tum":
         output = _export_tum(run, source)
     elif export_format == "trajectory_npz":
@@ -952,6 +1012,7 @@ def reconstruct(
     mask_sky: bool,
     filter_black: bool,
     filter_white: bool,
+    filter_edges: bool,
     decode_all: bool = False,
     stretch_mixed_aspect: bool = False,
 ):
@@ -1032,6 +1093,10 @@ def reconstruct(
         for stale in run.glob("K*.npz"):
             if stale.name not in written:
                 stale.unlink(missing_ok=True)
+                for stale_mask in run.glob(
+                    f"non_edge_masks_{stale.stem}_*.npy"
+                ):
+                    stale_mask.unlink(missing_ok=True)
         summary = {
             "images": names,
             "resolution_hw": list(images.shape[-2:]),
@@ -1080,6 +1145,7 @@ def reconstruct(
         mask_sky,
         filter_black,
         filter_white,
+        filter_edges,
     )
     return (
         viewer,
@@ -1123,6 +1189,7 @@ def reconstruct_slam(
     mask_sky: bool,
     filter_black: bool,
     filter_white: bool,
+    filter_edges: bool,
     decode_all: bool = False,
     stretch_mixed_aspect: bool = False,
 ):
@@ -1370,6 +1437,7 @@ def reconstruct_slam(
         mask_sky,
         filter_black,
         filter_white,
+        filter_edges,
     )
     return (
         viewer,
@@ -1409,6 +1477,7 @@ def continue_loop(
     mask_sky: bool,
     filter_black: bool,
     filter_white: bool,
+    filter_edges: bool,
     decode_all: bool = False,
 ):
     """Run ``more_passes`` further passes of the shown run's loop from its kept
@@ -1622,6 +1691,7 @@ def continue_loop(
         mask_sky,
         filter_black,
         filter_white,
+        filter_edges,
     )
     return (
         viewer,
@@ -1651,6 +1721,7 @@ def run_mode(
     mask_sky: bool,
     filter_black: bool,
     filter_white: bool,
+    filter_edges: bool,
     decode_all: bool = False,
     cutoff: float = LATENT_TOKEN_RMSE_DEFAULT_CUTOFF,
     patience: int = 1,
@@ -1677,6 +1748,7 @@ def run_mode(
             mask_sky,
             filter_black,
             filter_white,
+            filter_edges,
             decode_all,
             stretch_mixed_aspect=stretch_mixed_aspect,
         )
@@ -1690,6 +1762,7 @@ def run_mode(
         mask_sky,
         filter_black,
         filter_white,
+        filter_edges,
         decode_all,
         stretch_mixed_aspect=stretch_mixed_aspect,
     )
@@ -1839,6 +1912,7 @@ def build_app():
                     filter_white = gr.Checkbox(
                         value=False, label="Filter white background"
                     )
+                    filter_edges = gr.Checkbox(value=True, label="Filter edges")
                 viewer = gr.HTML(
                     EMPTY_VIEWER,
                     label="Reconstruction",
@@ -1915,6 +1989,7 @@ def build_app():
             mask_sky_in: bool,
             filter_black_in: bool,
             filter_white_in: bool,
+            filter_edges_in: bool,
             decode_all_in: bool,
             stretch_in: bool,
         ):
@@ -1943,6 +2018,7 @@ def build_app():
                 mask_sky_in,
                 filter_black_in,
                 filter_white_in,
+                filter_edges_in,
                 decode_all_in,
                 stretch_mixed_aspect=stretch_in,
             )
@@ -1962,6 +2038,7 @@ def build_app():
             mask_sky_in: bool,
             filter_black_in: bool,
             filter_white_in: bool,
+            filter_edges_in: bool,
             decode_all_in: bool,
         ):
             viewer_out, _, _, log_out, pass_out, frame_out, _ = continue_loop(
@@ -1971,6 +2048,7 @@ def build_app():
                 mask_sky_in,
                 filter_black_in,
                 filter_white_in,
+                filter_edges_in,
                 decode_all_in,
             )
             return viewer_out, log_out, pass_out, frame_out
@@ -1983,6 +2061,7 @@ def build_app():
             mask_sky_in: bool,
             filter_black_in: bool,
             filter_white_in: bool,
+            filter_edges_in: bool,
         ):
             viewer_out, _, _ = render(
                 result_in,
@@ -1992,6 +2071,7 @@ def build_app():
                 mask_sky_in,
                 filter_black_in,
                 filter_white_in,
+                filter_edges_in,
             )
             return viewer_out
 
@@ -2006,6 +2086,7 @@ def build_app():
                 mask_sky,
                 filter_black,
                 filter_white,
+                filter_edges,
             ],
             export_link,
         ).success(fn=None, inputs=export_link, js=START_DOWNLOAD, queue=False)
@@ -2019,6 +2100,7 @@ def build_app():
                 mask_sky.change,
                 filter_black.change,
                 filter_white.change,
+                filter_edges.change,
                 run_button.click,
                 continue_button.click,
             ],
@@ -2077,6 +2159,7 @@ def build_app():
                 mask_sky,
                 filter_black,
                 filter_white,
+                filter_edges,
                 decode_all,
                 stretch_mixed_aspect,
             ],
@@ -2099,6 +2182,7 @@ def build_app():
                 mask_sky,
                 filter_black,
                 filter_white,
+                filter_edges,
                 decode_all,
             ],
             [
@@ -2117,10 +2201,17 @@ def build_app():
             mask_sky,
             filter_black,
             filter_white,
+            filter_edges,
         ]
         for control in (pass_choice, frame_choice):
             control.input(_render_ui, view_inputs, [viewer])
-        for control in (show_cameras, mask_sky, filter_black, filter_white):
+        for control in (
+            show_cameras,
+            mask_sky,
+            filter_black,
+            filter_white,
+            filter_edges,
+        ):
             control.change(_render_ui, view_inputs, [viewer])
     return app
 

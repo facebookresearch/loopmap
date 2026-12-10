@@ -10,6 +10,11 @@ Summary of tests in this file:
 - test_select_points_filters_masks_frames_and_background: keep masks (sky), the
   optional confidence percentile, frame choice, background filters and the point
   cap select the expected points and colors.
+- test_non_edge_masks_drop_only_depth_discontinuities: on two fronto-parallel
+  planes (depths 1 and 2) split down the middle, only pixels within 2 px of
+  the depth jump are edges; a single plane has none; masks are SE(3)-invariant,
+  non-finite and non-positive-depth pixels stay kept without warnings, and
+  invalid shapes raise ValueError.
 - test_point_selection_validation_and_chunked_order: chunked selection retains
   seeded order; nonfinite data and mismatched image grids are handled.
 - test_frustum_includes_skew_and_rejects_mismatched_cameras: skew changes
@@ -59,6 +64,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from loopmap.utils.edges import non_edge_masks
 from loopmap.utils.sky import non_sky_mask_from_response, run_skyseg
 from loopmap.utils.visualization import (
     frustum_vertices_camera,
@@ -90,6 +96,59 @@ def test_select_points_filters_masks_frames_and_background() -> None:
         == 46
     )
     assert len(select_points(points, images, max_points=10)[0]) == 10
+
+
+def test_non_edge_masks_drop_only_depth_discontinuities() -> None:
+    import warnings
+
+    height, width, focal = 16, 20, 20.0
+    v, u = np.mgrid[:height, :width].astype(np.float32)
+    rays = np.stack(
+        [(u - width / 2) / focal, (v - height / 2) / focal, np.ones_like(u)],
+        axis=-1,
+    )
+    depth = np.where(u < width // 2, 1.0, 2.0).astype(np.float32)
+    identity = np.eye(4, dtype=np.float32)[None]
+    cam_points = rays * depth[..., None]
+    keep = non_edge_masks(cam_points[None], identity)[0]
+    distance = np.minimum(np.abs(u - (width // 2 - 1)), np.abs(u - width // 2))
+    assert not keep.all() and keep[distance > 2].all()
+    assert (distance[~keep] <= 2).all()
+    assert non_edge_masks(rays[None], identity).all()
+
+    # Rigid camera-to-world transform preserves the exact edge mask.
+    angle = np.float32(0.7)
+    cos_a, sin_a = np.cos(angle), np.sin(angle)
+    rotation = np.array(
+        [[cos_a, 0.0, sin_a], [0.0, 1.0, 0.0], [-sin_a, 0.0, cos_a]],
+        dtype=np.float32,
+    )
+    translation = np.array([1.5, -2.0, 3.25], dtype=np.float32)
+    pose = np.eye(4, dtype=np.float32)
+    pose[:3, :3], pose[:3, 3] = rotation, translation
+    world_points = cam_points @ rotation.T + translation
+    assert np.array_equal(
+        non_edge_masks(world_points[None], pose[None])[0], keep
+    )
+
+    # Non-finite and non-positive-depth pixels are excluded from neighbourhoods
+    # and kept without emitting RuntimeWarnings.
+    mixed = cam_points.copy()
+    mixed[2, 2] = np.nan
+    mixed[3, 3] = np.inf
+    mixed[8, width // 2] = 0.0
+    mixed[9, width // 2] = -rays[9, width // 2]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        mixed_keep = non_edge_masks(mixed[None], identity)[0]
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    for row, col in ((2, 2), (3, 3), (8, width // 2), (9, width // 2)):
+        assert mixed_keep[row, col]
+
+    with pytest.raises(ValueError, match="points must have shape"):
+        non_edge_masks(cam_points, identity)
+    with pytest.raises(ValueError, match="camera_to_world must have shape"):
+        non_edge_masks(cam_points[None], np.eye(4, dtype=np.float32))
 
 
 def test_point_selection_validation_and_chunked_order() -> None:
@@ -275,7 +334,7 @@ def test_gradio_callbacks_run_the_loop_and_render(tmp_path: Path) -> None:
     run_dir, gallery, message = demo.handle_uploads(uploads, None, 1.0)
     assert len(gallery) == 3 and "3 images" in message
     viewer, npz, glb, log, pass_update, frame_update = demo.reconstruct(
-        run_dir, 3, "1", 1e9, 1, True, True, False, False
+        run_dir, 3, "1", 1e9, 1, True, True, False, False, False
     )
     assert (
         Path(glb).exists()
@@ -299,19 +358,38 @@ def test_gradio_callbacks_run_the_loop_and_render(tmp_path: Path) -> None:
         return len(trimesh.load(glb_path).geometry["points"].vertices)
 
     full = point_count(
-        demo.render(run_dir, "K1", "All", False, False, False, False)[2]
+        demo.render(run_dir, "K1", "All", False, False, False, False, False)[2]
     )
     no_sky = point_count(
-        demo.render(run_dir, "K1", "All", False, True, False, False)[2]
+        demo.render(run_dir, "K1", "All", False, True, False, False, False)[2]
     )
     assert no_sky == full // 2
-    demo.render(run_dir, "K_stop (pass 2)", "1: 1.png", True, True, True, True)
+    demo.render(
+        run_dir,
+        "K_stop (pass 2)",
+        "1: 1.png",
+        True,
+        True,
+        True,
+        True,
+        False,
+    )
     assert StubSky.calls == 1 and (Path(run_dir) / "non_sky_masks.npy").exists()
     from urllib.parse import unquote
 
-    def export_path(format_name: str, mask_sky: bool = True) -> Path:
+    def export_path(
+        format_name: str, mask_sky: bool = True, filter_edges: bool = False
+    ) -> Path:
         markup = demo.export_result(
-            run_dir, "K1", format_name, "All", False, mask_sky, False, False
+            run_dir,
+            "K1",
+            format_name,
+            "All",
+            False,
+            mask_sky,
+            False,
+            False,
+            filter_edges,
         )
         assert markup.startswith('<a href="./gradio_api/file=')
         return Path(unquote(markup.split("file=", 1)[1].split('"', 1)[0]))
@@ -327,11 +405,89 @@ def test_gradio_callbacks_run_the_loop_and_render(tmp_path: Path) -> None:
     trajectory = Path(run_dir) / "trajectory_tum.txt"
     trajectory.write_text("0 0 0 0 0 0 0 1\n")
     assert export_path("tum") == trajectory
+
+    # Exercise filter_edges=True end-to-end on piecewise-planar geometry (tiny
+    # random weights have noisy depth at every pixel): single-frame scoping,
+    # no double K_stop pass, disk caching across sky toggles and COLMAP export.
+    for npz_name in ("K1.npz", "K_stop.npz"):
+        pass_path = Path(run_dir) / npz_name
+        with np.load(pass_path) as arrays:
+            payload = {name: arrays[name] for name in arrays.files}
+        views, height, width, _ = payload["points"].shape
+        v_grid, u_grid = np.mgrid[:height, :width].astype(np.float32)
+        rays = np.stack(
+            [
+                (u_grid - width / 2) / 32.0,
+                (v_grid - height / 2) / 32.0,
+                np.ones_like(u_grid),
+            ],
+            axis=-1,
+        )
+        step_depth = np.where(u_grid < width // 2, 1.0, 2.0).astype(np.float32)
+        payload["points"] = np.broadcast_to(
+            rays * step_depth[..., None], (views, height, width, 3)
+        ).copy()
+        payload["camera_to_world"] = np.broadcast_to(
+            np.eye(4, dtype=np.float32), (views, 4, 4)
+        ).copy()
+        demo._atomic_savez(pass_path, **payload)
+
+    edge_call_views: list[int] = []
+    real_non_edge_masks = demo.non_edge_masks
+
+    def spy_non_edge_masks(points, camera_to_world, **kwargs):
+        edge_call_views.append(points.shape[0])
+        return real_non_edge_masks(points, camera_to_world, **kwargs)
+
+    demo.non_edge_masks = spy_non_edge_masks
+    demo.render(
+        run_dir,
+        "K_stop (pass 2)",
+        "1: 1.png",
+        True,
+        True,
+        True,
+        True,
+        True,
+    )
+    assert edge_call_views == [1, 1]
+    assert not list(Path(run_dir).glob("non_edge_masks_*.npy"))
+
+    edge_call_views.clear()
+    planar_full = point_count(
+        demo.render(run_dir, "K1", "All", False, False, False, False, False)[2]
+    )
+    no_edges = point_count(
+        demo.render(run_dir, "K1", "All", False, False, False, False, True)[2]
+    )
+    assert edge_call_views == [3, 3]
+    assert len(list(Path(run_dir).glob("non_edge_masks_*.npy"))) == 2
+    no_sky_and_edges = point_count(
+        demo.render(run_dir, "K1", "All", False, True, False, False, True)[2]
+    )
+    assert edge_call_views == [3, 3]
+    with np.load(Path(run_dir) / "K1.npz") as arrays:
+        expected_edges = real_non_edge_masks(
+            arrays["points"], arrays["camera_to_world"]
+        )
+        expected_sky = np.load(Path(run_dir) / "non_sky_masks.npy")
+    assert 0 < no_edges < planar_full
+    assert no_edges == int(expected_edges.sum())
+    assert 0 < no_sky_and_edges < no_edges
+    assert no_sky_and_edges == int((expected_sky & expected_edges).sum())
+    exported_no_edges = export_path("colmap", True, False)
+    exported_with_edges = export_path("colmap", True, True)
+    assert (
+        exported_with_edges.suffix == ".zip" and exported_with_edges.is_file()
+    )
+    assert exported_with_edges != exported_no_edges
+    assert edge_call_views == [3, 3]
+    demo.non_edge_masks = real_non_edge_masks
     # A single image is accepted (depth, intrinsics and points; the one camera
     # is the identity).
     single_dir, _, _ = demo.handle_uploads(uploads[:1], None, 1.0)
     _, single_npz, _, single_log, _, _ = demo.reconstruct(
-        single_dir, 2, "", 1e9, 1, True, False, False, False
+        single_dir, 2, "", 1e9, 1, True, False, False, False, False
     )
     assert "1 images" in single_log
     with np.load(single_npz) as arrays:
@@ -353,7 +509,17 @@ def test_gradio_callbacks_run_the_loop_and_render(tmp_path: Path) -> None:
 
     all_dir, _, _ = demo.handle_uploads(uploads, None, 1.0)
     viewer, npz, glb, log, pass_update, _ = demo.reconstruct(
-        all_dir, 4, "2", 0.0, 1, True, False, False, False, decode_all=True
+        all_dir,
+        4,
+        "2",
+        0.0,
+        1,
+        True,
+        False,
+        False,
+        False,
+        False,
+        decode_all=True,
     )
     assert "K_stop = 4" in log and pass_update["choices"] == [
         "K_stop (pass 4)",
@@ -382,13 +548,13 @@ def test_gradio_callbacks_run_the_loop_and_render(tmp_path: Path) -> None:
         np.testing.assert_allclose(origin, origins[0], atol=1e-6)
     # Choosing another pass opens the viewer there (GLBs reused).
     viewer_k2, _, _ = demo.render(
-        all_dir, "K2", "All", True, False, False, False
+        all_dir, "K2", "All", True, False, False, False, False
     )
     assert viewer_steps(viewer_k2)[1] == 1
     # Continuing with "Decode all passes" saves every new pass without
     # duplicating K_stop.
     viewer, npz, _, log, pass_update, _, _ = demo.continue_loop(
-        all_dir, 2, True, False, False, False, True
+        all_dir, 2, True, False, False, False, False, True
     )
     assert npz.endswith("K_stop.npz") and pass_update["choices"] == [
         "K_stop (pass 6)",
@@ -444,7 +610,18 @@ def test_gradio_mixed_aspect_and_friendly_errors(tmp_path: Path) -> None:
     ]
     run_dir, _, _ = demo.handle_uploads(uploads, None, 1.0)
     with pytest.raises(gr.Error) as exc_info:
-        demo.reconstruct(run_dir, 2, "", 1e9, 1, True, False, False, False)
+        demo.reconstruct(
+            run_dir,
+            2,
+            "",
+            1e9,
+            1,
+            True,
+            False,
+            False,
+            False,
+            False,
+        )
     message = str(exc_info.value)
     assert "portrait.png" in message
     assert str(tmp_path) not in message
@@ -460,6 +637,7 @@ def test_gradio_mixed_aspect_and_friendly_errors(tmp_path: Path) -> None:
         False,
         False,
         False,
+        False,
         stretch_mixed_aspect=True,
     )
     assert Path(npz).is_file() and Path(glb).is_file() and "2 images" in log
@@ -468,7 +646,18 @@ def test_gradio_mixed_aspect_and_friendly_errors(tmp_path: Path) -> None:
     corrupt.write_bytes(b"not a valid image")
     bad_dir, _, _ = demo.handle_uploads([str(corrupt)], None, 1.0)
     with pytest.raises(gr.Error) as bad_exc:
-        demo.reconstruct(bad_dir, 2, "", 1e9, 1, True, False, False, False)
+        demo.reconstruct(
+            bad_dir,
+            2,
+            "",
+            1e9,
+            1,
+            True,
+            False,
+            False,
+            False,
+            False,
+        )
     assert demo.ARGS.workdir not in str(bad_exc.value)
     assert str(tmp_path) not in str(bad_exc.value)
 
@@ -483,7 +672,7 @@ def test_gradio_continue_loop_primary_none_and_atomic_k_stop(
         _save_image(tmp_path / f"img_{i}.png", (40, 64), i) for i in range(2)
     ]
     run_dir, _, _ = demo.handle_uploads(uploads, None, 1.0)
-    demo.reconstruct(run_dir, 2, "", 0.0, 1, True, False, False, False)
+    demo.reconstruct(run_dir, 2, "", 0.0, 1, True, False, False, False, False)
     # Simulate an evicted state where recomputing the initial passes now fires
     # the stopping rule at pass 2, so the resumed loop returns primary=None.
     demo.STATES.clear()
@@ -494,7 +683,7 @@ def test_gradio_continue_loop_primary_none_and_atomic_k_stop(
     summary_path.write_text(json.dumps(summary), encoding="utf-8")
 
     _, npz, _, log, pass_update, _, _ = demo.continue_loop(
-        run_dir, 2, True, False, False, False
+        run_dir, 2, True, False, False, False, False
     )
     assert Path(run_dir, "K_stop.npz").is_file()
     assert not (Path(run_dir) / "K2.npz").exists()
@@ -514,11 +703,18 @@ def test_gradio_render_rejects_path_traversal_and_bad_frames(
         _save_image(tmp_path / f"v_{i}.png", (40, 64), i) for i in range(2)
     ]
     run_dir, _, _ = demo.handle_uploads(uploads, None, 1.0)
-    demo.reconstruct(run_dir, 2, "", 1e9, 1, True, False, False, False)
+    demo.reconstruct(run_dir, 2, "", 1e9, 1, True, False, False, False, False)
 
     with pytest.raises(gr.Error, match="Invalid reconstruction directory"):
         demo.render(
-            str(tmp_path), "K_stop (pass 2)", "All", True, False, False, False
+            str(tmp_path),
+            "K_stop (pass 2)",
+            "All",
+            True,
+            False,
+            False,
+            False,
+            False,
         )
     with pytest.raises(gr.Error, match="Invalid reconstruction directory"):
         demo.render(
@@ -529,13 +725,30 @@ def test_gradio_render_rejects_path_traversal_and_bad_frames(
             False,
             False,
             False,
+            False,
         )
     for bad_pass in ("../K_stop", "K_stop/../evil", "foo"):
         with pytest.raises(gr.Error, match="Invalid reconstruction pass"):
-            demo.render(run_dir, bad_pass, "All", True, False, False, False)
+            demo.render(
+                run_dir,
+                bad_pass,
+                "All",
+                True,
+                False,
+                False,
+                False,
+                False,
+            )
     with pytest.raises(gr.Error, match="Invalid frame selection"):
         demo.render(
-            run_dir, "K_stop (pass 2)", "bad: frame", True, False, False, False
+            run_dir,
+            "K_stop (pass 2)",
+            "bad: frame",
+            True,
+            False,
+            False,
+            False,
+            False,
         )
     with pytest.raises(gr.Error, match="out of range"):
         demo.render(
@@ -543,6 +756,7 @@ def test_gradio_render_rejects_path_traversal_and_bad_frames(
             "K_stop (pass 2)",
             "99: missing.png",
             True,
+            False,
             False,
             False,
             False,
@@ -630,6 +844,7 @@ def test_gradio_slam_exports_decoded_steps_and_uploads(
         False,
         False,
         False,
+        False,
     )
     result_dir = Path(outputs[6])
     summary = json.loads((result_dir / "summary.json").read_text("utf-8"))
@@ -637,7 +852,15 @@ def test_gradio_slam_exports_decoded_steps_and_uploads(
 
     def export_file(pass_choice: str, fmt: str) -> Path:
         link = demo.export_result(
-            str(result_dir), pass_choice, fmt, "All", True, False, False, False
+            str(result_dir),
+            pass_choice,
+            fmt,
+            "All",
+            True,
+            False,
+            False,
+            False,
+            False,
         )
         return Path(unquote(link.split("file=", 1)[1].split('"', 1)[0]))
 
@@ -662,13 +885,25 @@ def test_gradio_slam_exports_decoded_steps_and_uploads(
         demo.EXPORT_FORMATS
     )
     with pytest.raises(gr.Error, match="requires a SLAM reconstruction"):
-        demo.reconstruct(dup_dir, 2, "", 1e9, 1, True, False, False, False)
+        demo.reconstruct(
+            dup_dir,
+            2,
+            "",
+            1e9,
+            1,
+            True,
+            False,
+            False,
+            False,
+            False,
+        )
         demo.export_result(
             dup_dir,
             "K_stop (pass 2)",
             "trajectory_npz",
             "All",
             True,
+            False,
             False,
             False,
             False,

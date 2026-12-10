@@ -55,7 +55,7 @@ PLY exports use binary little-endian XYZ + RGB and keep all finite points.
 
 ## COLMAP binary export
 
-In the Gradio demo, select a pass in **Pass**, choose **COLMAP (.zip)** under **Export format**, and click **Export** (the same control exports NumPy, GLB, SLAM `trajectory.npz`, and per-pass TUM trajectories). The export honors the active sky and background filters and includes all reconstructed views (keyframes in SLAM mode).
+In the Gradio demo, select a pass in **Pass**, choose **COLMAP (.zip)** under **Export format**, and click **Export** (the same control exports NumPy, GLB, SLAM `trajectory.npz`, and per-pass TUM trajectories). The export honors the active sky, edge, and background filters and includes all reconstructed views (keyframes in SLAM mode).
 
 To export a saved pass from the command line:
 
