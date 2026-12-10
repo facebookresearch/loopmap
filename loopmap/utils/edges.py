@@ -35,7 +35,7 @@ def _max_pool_3x3(values: np.ndarray, pad: float) -> np.ndarray:
     )
 
 
-def points_to_normals(
+def _points_to_normals(
     points: np.ndarray, mask: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
     """Unit normals ``(H, W, 3)`` and their validity ``(H, W)`` from points
@@ -80,12 +80,12 @@ def points_to_normals(
     return np.where(normal_mask[..., None], normal, 0), normal_mask
 
 
-def normals_edge(
+def _normals_edge(
     normals: np.ndarray, mask: np.ndarray, tol: float
 ) -> np.ndarray:
-    """``(H, W)`` bool: the largest angle between a normal and the valid normals
-    of its (edge-padded) 3x3 window, max-pooled over 3x3, exceeds ``tol``
-    degrees."""
+    """``(H, W)`` bool: the largest angle between a unit normal and the valid
+    normals of its (edge-padded) 3x3 window, max-pooled over 3x3, exceeds
+    ``tol`` degrees."""
     height, width = mask.shape
     normals_pad = np.pad(normals, ((1, 1), (1, 1), (0, 0)), mode="edge")
     mask_pad = np.pad(mask, 1, mode="edge")
@@ -99,13 +99,13 @@ def normals_edge(
     return _max_pool_3x3(angle, -np.inf) > np.deg2rad(tol)
 
 
-def depth_edge(depth: np.ndarray, mask: np.ndarray, rtol: float) -> np.ndarray:
+def _depth_edge(depth: np.ndarray, mask: np.ndarray, rtol: float) -> np.ndarray:
     """``(H, W)`` bool: the range of the valid depths in the 3x3 window,
-    relative to the depth, exceeds ``rtol``."""
+    relative to the depth, exceeds ``rtol`` (False outside ``mask``)."""
     with np.errstate(invalid="ignore", divide="ignore"):
         high = _max_pool_3x3(np.where(mask, depth, -np.inf), -np.inf)
         low = _max_pool_3x3(np.where(mask, -depth, -np.inf), -np.inf)
-        return (high + low) / depth > rtol
+        return mask & ((high + low) / depth > rtol)
 
 
 def non_edge_masks(
@@ -116,10 +116,12 @@ def non_edge_masks(
     depth_rtol: float = 0.03,
 ) -> np.ndarray:
     """``(V, H, W)`` bool, True where not an edge, for world points ``(V, H, W,
-    3)`` and camera-to-world poses ``(V, 4, 4)``. Non-finite points are
-    excluded from the neighbourhoods (and kept: other filters drop them)."""
-    points = np.asarray(points, dtype=np.float32)
-    camera_to_world = np.asarray(camera_to_world, dtype=np.float32)
+    3)`` and camera-to-world poses ``(V, 4, 4)``. Non-finite and
+    non-positive-depth points are excluded from the neighbourhoods (and kept:
+    other filters drop them)."""
+    with np.errstate(invalid="ignore", over="ignore"):
+        points = np.asarray(points, dtype=np.float32)
+        camera_to_world = np.asarray(camera_to_world, dtype=np.float32)
     if points.ndim != 4 or points.shape[-1] != 3:
         raise ValueError("points must have shape (V, H, W, 3)")
     if camera_to_world.shape != (points.shape[0], 4, 4):
@@ -129,14 +131,17 @@ def non_edge_masks(
         zip(points, camera_to_world, strict=True)
     ):
         rotation, center = pose[:3, :3], pose[:3, 3]
-        depth = (world - center) @ rotation[:, 2]
-        mask = np.isfinite(world).all(axis=-1) & (depth > 0)
+        with np.errstate(invalid="ignore", over="ignore"):
+            depth = (world - center) @ rotation[:, 2]
+        mask = (
+            np.isfinite(world).all(axis=-1) & np.isfinite(depth) & (depth > 0)
+        )
         if not mask.any():
             continue
-        normals, normal_mask = points_to_normals(
+        normals, normal_mask = _points_to_normals(
             np.where(mask[..., None], world, 0), mask
         )
-        edges = normals_edge(normals, normal_mask, normal_tol) & depth_edge(
+        edges = _normals_edge(normals, normal_mask, normal_tol) & _depth_edge(
             depth, mask, depth_rtol
         )
         keep[view] = ~edges

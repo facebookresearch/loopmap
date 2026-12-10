@@ -475,6 +475,35 @@ def non_sky_masks(run: Path, images: np.ndarray) -> np.ndarray | None:
         return masks
 
 
+def cached_non_edge_masks(
+    source: Path,
+    points: np.ndarray,
+    camera_to_world: np.ndarray,
+    frames: list[int] | None = None,
+) -> np.ndarray:
+    """Cached ``(V, H, W)`` non-edge masks for one saved pass (invalidated on
+    ``.npz`` rewrite). When uncached and restricted to ``frames``, computes
+    only those views without writing a partial cache."""
+    run = source.parent
+    with _run_lock(run):
+        version = source.stat().st_mtime_ns
+        cache = run / f"non_edge_masks_{source.stem}_{version}.npy"
+        if cache.is_file():
+            return np.load(cache)
+        if frames is not None:
+            masks = np.ones(points.shape[:-1], dtype=bool)
+            masks[frames] = non_edge_masks(
+                points[frames], camera_to_world[frames]
+            )
+            return masks
+        for stale in run.glob(f"non_edge_masks_{source.stem}_*.npy"):
+            if stale != cache:
+                stale.unlink(missing_ok=True)
+        masks = non_edge_masks(points, camera_to_world)
+        _atomic_save_npy(cache, masks)
+        return masks
+
+
 def _file_path(item) -> str:
     return (
         item
@@ -748,7 +777,12 @@ def render(
                 raise gr.Error("Selected frame is out of range.")
             keep_mask = non_sky_masks(run, data["images"]) if mask_sky else None
             if filter_edges:
-                edges = non_edge_masks(data["points"], data["camera_to_world"])
+                edges = cached_non_edge_masks(
+                    path,
+                    data["points"],
+                    data["camera_to_world"],
+                    frames=frames,
+                )
                 keep_mask = edges if keep_mask is None else keep_mask & edges
             points, colors = select_points(
                 data["points"],
@@ -762,6 +796,7 @@ def render(
             return data, points, colors
 
         steps = []
+        stop_selected = None
         for step, path in passes.items():
             glb = run / f"scene_K{step}_{key}.glb"
             label = f"K = {step}" + (" (K_stop)" if step == stop_pass else "")
@@ -769,7 +804,8 @@ def render(
             if glb.exists():
                 continue
             if not shared:
-                _, reference, _ = selected(stop_npz)
+                stop_selected = selected(stop_npz)
+                _, reference, _ = stop_selected
                 center = (
                     np.median(reference, axis=0)
                     if len(reference)
@@ -787,7 +823,11 @@ def render(
                 shared.update(
                     center=center, camera_scale=0.1 * max(extent, 1e-6)
                 )
-            data, points, colors = selected(path)
+            if path == stop_npz and stop_selected is not None:
+                data, points, colors = stop_selected
+                stop_selected = None
+            else:
+                data, points, colors = selected(path)
             cameras = (
                 (
                     data["camera_to_world"],
@@ -846,8 +886,8 @@ def _export_colmap(
                 images = data["images"]
                 keep_mask = non_sky_masks(run, images) if mask_sky else None
                 if filter_edges:
-                    edges = non_edge_masks(
-                        data["points"], data["camera_to_world"]
+                    edges = cached_non_edge_masks(
+                        source, data["points"], data["camera_to_world"]
                     )
                     keep_mask = (
                         edges if keep_mask is None else keep_mask & edges
@@ -1053,6 +1093,10 @@ def reconstruct(
         for stale in run.glob("K*.npz"):
             if stale.name not in written:
                 stale.unlink(missing_ok=True)
+                for stale_mask in run.glob(
+                    f"non_edge_masks_{stale.stem}_*.npy"
+                ):
+                    stale_mask.unlink(missing_ok=True)
         summary = {
             "images": names,
             "resolution_hw": list(images.shape[-2:]),
