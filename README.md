@@ -72,6 +72,13 @@ micromamba activate loopmap
 python -m pip install .
 ```
 
+Or, with [pixi](https://pixi.sh), which installs a locked environment with the right PyTorch build for your
+platform (CUDA on Linux/Windows with an NVIDIA driver, MPS on Apple silicon, CPU otherwise):
+
+```bash
+pixi run loopmap-infer --help   # or: pixi shell
+```
+
 Add `.[demo]` for the Gradio app, or `.[dev,colmap-test]` for development and tests. See [docs/installation.md](docs/installation.md) for wheel installs, offline wheelhouses, CPU/local-asset options, and release checks.
 
 <a id="checkpoint"></a>

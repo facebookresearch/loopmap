@@ -59,7 +59,11 @@ import numpy as np
 import torch
 from PIL import Image, ImageOps
 
-from loopmap.cli._arguments import positive_int, validate_num_gpus
+from loopmap.cli._arguments import (
+    default_device,
+    positive_int,
+    validate_num_gpus,
+)
 from loopmap.inference import LoopMapper, inference_size_hw, load_images
 from loopmap.models.adaptive_stopping import LATENT_TOKEN_RMSE_DEFAULT_CUTOFF
 from loopmap.models.memory_efficient_inference import MemoryEfficientInference
@@ -205,9 +209,7 @@ def main() -> None:
         action="store_true",
         help="skip keyframes.ply and scene.glb",
     )
-    parser.add_argument(
-        "--device", default="cuda" if torch.cuda.is_available() else "cpu"
-    )
+    parser.add_argument("--device", default=default_device())
     parser.add_argument(
         "--num-gpus",
         type=positive_int,

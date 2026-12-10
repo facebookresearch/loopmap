@@ -18,10 +18,10 @@ from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
-import torch
 
 from loopmap.cli._arguments import (
     RESIZE_POLICIES,
+    default_device,
     image_paths,
     output_file,
     patch_multiple,
@@ -106,9 +106,7 @@ def main() -> None:
         default="strict",
         help="strict rejects mixed aspect ratios; stretch resizes to view 0",
     )
-    parser.add_argument(
-        "--device", default="cuda" if torch.cuda.is_available() else "cpu"
-    )
+    parser.add_argument("--device", default=default_device())
     parser.add_argument(
         "--num-gpus",
         type=positive_int,

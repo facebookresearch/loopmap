@@ -67,6 +67,7 @@ from urllib.parse import quote
 import numpy as np
 import torch
 
+from loopmap.cli._arguments import default_device
 from loopmap.inference import LoopMapper, inference_size_hw, load_images
 from loopmap.models.adaptive_stopping import LATENT_TOKEN_RMSE_DEFAULT_CUTOFF
 from loopmap.models.memory_efficient_inference import MemoryEfficientInference
@@ -2230,9 +2231,7 @@ def main() -> None:
     parser.add_argument(
         "--checkpoint", required=True, help="LoopMap checkpoint (.safetensors)"
     )
-    parser.add_argument(
-        "--device", default="cuda" if torch.cuda.is_available() else "cpu"
-    )
+    parser.add_argument("--device", default=default_device())
     parser.add_argument(
         "--workdir",
         default="runs/gradio",

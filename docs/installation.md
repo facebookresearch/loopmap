@@ -19,6 +19,23 @@ python -m pip install ./dist/loopmap-1.0.0-py3-none-any.whl
 
 Both install the Python API and the `loopmap-demo`, `loopmap-infer`, `loopmap-export-colmap`, and `loopmap-benchmark-memory` commands. The Gradio and SLAM launch scripts (`demo/demo_gradio.py`, `demo/demo_slam.py`) require a repository checkout or extracted source distribution. Without activating the environment, prefix commands with `micromamba run -n loopmap`.
 
+## Pixi
+
+[Pixi](https://pixi.sh) installs LoopMap (editable) with all dependencies from conda-forge, including the demo
+extras, from the locked `pixi.lock`:
+
+```bash
+pixi run loopmap-infer --checkpoint loopmap.safetensors --images frames --output out.npz
+pixi run gradio --checkpoint loopmap.safetensors   # Gradio demo
+pixi run -e dev test                                # CPU tests
+pixi run -e dev lint                                # ruff check and format check
+```
+
+The lock file covers `linux-64`, `linux-aarch64`, `osx-arm64` and `win-64`. On Linux and Windows hosts with an
+NVIDIA driver (CUDA 12 or newer), pixi selects the `*-cuda` platform and installs the CUDA build of PyTorch; elsewhere
+it installs the CPU build, which uses Metal (MPS) on Apple silicon (macOS 13.3 or newer). The inference CLIs default to `cuda`, then `mps`,
+then `cpu`.
+
 ## CPU and Offline Use
 
 - **CPU inference:** pass `--device cpu` to the inference CLIs (`loopmap-benchmark-memory` requires CUDA).

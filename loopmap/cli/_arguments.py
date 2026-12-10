@@ -14,6 +14,17 @@ IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 RESIZE_POLICIES = ("strict", "stretch")
 
 
+def default_device() -> str:
+    """CUDA if available, then Apple-silicon MPS, else CPU."""
+    import torch
+
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
 def validate_device(device: str) -> str:
     import torch
 
