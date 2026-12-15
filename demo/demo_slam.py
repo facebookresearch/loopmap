@@ -54,6 +54,7 @@ import tempfile
 import time
 from contextlib import ExitStack
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -82,13 +83,31 @@ IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 PATCH_SIZE = 16
 
 
+class _FrameSource(NamedTuple):
+    frame_paths: list[Path]
+    num_frames: int
+    stream_hz: float | None
+    size_hw: tuple[int, int]
+    frame_names: list[str]
+    timestamps: np.ndarray
+    timestamp_source: str
+
+
+class _KeyframeSelection(NamedTuple):
+    height: int
+    width: int
+    patches_per_frame: int
+    stride: int
+    positions: np.ndarray
+
+
 def parse_steps(text: str | None) -> list[int] | None:
     if text is None or not text.strip():
         return None
     return [int(value) for value in text.replace(" ", "").split(",") if value]
 
 
-def main() -> None:
+def _parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -215,8 +234,12 @@ def main() -> None:
         help="sequence-parallel CUDA GPUs on this host (default: 1)",
     )
     args = parser.parse_args()
+    return parser, args
 
-    output = Path(args.output)
+
+def _validate_output_path(
+    parser: argparse.ArgumentParser, output: Path
+) -> None:
     if output.exists() or output.is_symlink():
         parser.error(f"output already exists: {output}; use a new directory")
     for parent in output.parents:
@@ -224,6 +247,11 @@ def main() -> None:
             parser.error(f"output parent is a broken symlink: {parent}")
         if parent.exists() and not parent.is_dir():
             parser.error(f"output parent is not a directory: {parent}")
+
+
+def _preflight_options(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> tuple[list[int] | None, torch.device, MemoryEfficientInference | None]:
     if args.fps is not None and (not math.isfinite(args.fps) or args.fps <= 0):
         parser.error("--fps must be finite and positive")
     if args.long_side < PATCH_SIZE or args.long_side % PATCH_SIZE:
@@ -258,44 +286,68 @@ def main() -> None:
                 f"scene export needs trimesh ({error}); "
                 "install trimesh or use --no-scene"
             )
+    return decode_steps, device, memory_efficient_config
 
+
+def _inspect_source(args: argparse.Namespace) -> _FrameSource:
+    if args.images:
+        frame_paths = sorted(
+            path
+            for path in Path(args.images).iterdir()
+            if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES
+        )
+        if not frame_paths:
+            raise ValueError(f"no images in {args.images}")
+        num_frames, stream_hz = len(frame_paths), args.fps
+        with Image.open(frame_paths[0]) as first:
+            oriented = ImageOps.exif_transpose(first)
+            source_hw = (oriented.height, oriented.width)
+        frame_names = [path.name for path in frame_paths]
+        timestamps = frame_timestamps(num_frames, stream_hz)
+        timestamp_source = (
+            "image_fps" if stream_hz is not None else "frame_index"
+        )
+    else:
+        frame_paths = []
+        video = scan_video(Path(args.video))
+        num_frames, source_hw = video.num_frames, video.size_hw
+        if num_frames == 0:
+            raise ValueError(f"no frames in {args.video}")
+        timestamps, timestamp_source = video.timeline(fps_override=args.fps)
+        stream_hz = args.fps or video.fps
+        if (
+            stream_hz is None
+            and timestamp_source == "video_pts"
+            and num_frames > 1
+        ):
+            stream_hz = (num_frames - 1) / (timestamps[-1] - timestamps[0])
+        frame_names = [f"{position:06d}" for position in range(num_frames)]
+        if timestamp_source in {"video_fps", "frame_index"}:
+            print(
+                "warning: video presentation timestamps unavailable; "
+                f"using {timestamp_source}"
+            )
+    return _FrameSource(
+        frame_paths=frame_paths,
+        num_frames=num_frames,
+        stream_hz=stream_hz,
+        size_hw=source_hw,
+        frame_names=frame_names,
+        timestamps=timestamps,
+        timestamp_source=timestamp_source,
+    )
+
+
+def _prepare_keyframes(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> tuple[_FrameSource, _KeyframeSelection]:
     try:
-        if args.images:
-            frame_paths = sorted(
-                path
-                for path in Path(args.images).iterdir()
-                if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES
-            )
-            if not frame_paths:
-                raise ValueError(f"no images in {args.images}")
-            num_frames, stream_hz = len(frame_paths), args.fps
-            with Image.open(frame_paths[0]) as first:
-                oriented = ImageOps.exif_transpose(first)
-                source_hw = (oriented.height, oriented.width)
-            frame_names = [path.name for path in frame_paths]
-            timestamps = frame_timestamps(num_frames, stream_hz)
-            timestamp_source = (
-                "image_fps" if stream_hz is not None else "frame_index"
-            )
-        else:
-            video = scan_video(Path(args.video))
-            num_frames, source_hw = video.num_frames, video.size_hw
-            if num_frames == 0:
-                raise ValueError(f"no frames in {args.video}")
-            timestamps, timestamp_source = video.timeline(fps_override=args.fps)
-            stream_hz = args.fps or video.fps
-            if (
-                stream_hz is None
-                and timestamp_source == "video_pts"
-                and num_frames > 1
-            ):
-                stream_hz = (num_frames - 1) / (timestamps[-1] - timestamps[0])
-            frame_names = [f"{position:06d}" for position in range(num_frames)]
-            if timestamp_source in {"video_fps", "frame_index"}:
-                print(
-                    "warning: video presentation timestamps unavailable; "
-                    f"using {timestamp_source}"
-                )
+        source = _inspect_source(args)
+        num_frames, stream_hz, source_hw = (
+            source.num_frames,
+            source.stream_hz,
+            source.size_hw,
+        )
         if min(source_hw) < 1:
             raise ValueError(f"invalid source size: {source_hw}")
 
@@ -343,11 +395,29 @@ def main() -> None:
         and stream_hz / stride > args.keyframe_hz + 1e-9
     ):
         print("warning: override exceeds nominal --keyframe-hz")
+    return source, _KeyframeSelection(
+        height=height,
+        width=width,
+        patches_per_frame=patches_per_frame,
+        stride=stride,
+        positions=keyframes,
+    )
 
+
+def _load_keyframe_images(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+    source: _FrameSource,
+    selection: _KeyframeSelection,
+) -> tuple[torch.Tensor, float]:
+    keyframes = selection.positions
+    height, width = selection.height, selection.width
     started = time.perf_counter()
     try:
         if args.images:
-            keyframe_paths = [frame_paths[position] for position in keyframes]
+            keyframe_paths = [
+                source.frame_paths[position] for position in keyframes
+            ]
             keyframe_images = load_images(
                 keyframe_paths,
                 long_side=args.long_side,
@@ -371,6 +441,21 @@ def main() -> None:
             "cannot guarantee the token budget"
         )
     load_seconds = time.perf_counter() - started
+    return keyframe_images, load_seconds
+
+
+def main() -> None:
+    parser, args = _parse_args()
+    output = Path(args.output)
+    _validate_output_path(parser, output)
+    decode_steps, device, memory_efficient_config = _preflight_options(
+        parser, args
+    )
+    source, selection = _prepare_keyframes(parser, args)
+    keyframe_images, load_seconds = _load_keyframe_images(
+        parser, args, source, selection
+    )
+    keyframes = selection.positions
 
     rule = {
         "criterion": "latent_token_rmse",
@@ -402,11 +487,11 @@ def main() -> None:
             model,
             keyframe_images,
             keyframes,
-            num_frames,
+            source.num_frames,
             max_steps=args.max_steps,
             decode_steps=decode_steps,
             adaptive_stopping=rule,
-            timestamps=timestamps,
+            timestamps=source.timestamps,
         )
         if device.type == "cuda":
             torch.cuda.synchronize(device)
@@ -437,18 +522,20 @@ def main() -> None:
         intrinsics=result.intrinsics,
         is_keyframe=result.is_keyframe,
         keyframes=keyframes,
-        frames=np.array(frame_names),
+        frames=np.array(source.frame_names),
         timestamps=result.timestamps,
-        timestamp_source=timestamp_source,
+        timestamp_source=source.timestamp_source,
         stop_step=loop_result.stop_step,
         trajectory_step=result.trajectory_step,
         **trajectory_arrays,
     )
     write_tum_trajectory(
-        output / "trajectory_tum.txt", result.camera_to_world, timestamps
+        output / "trajectory_tum.txt", result.camera_to_world, source.timestamps
     )
     image_array = keyframe_images.numpy()
-    keyframe_names = np.array([frame_names[position] for position in keyframes])
+    keyframe_names = np.array(
+        [source.frame_names[position] for position in keyframes]
+    )
     requested = sorted(set(decode_steps or ()))
     saved_passes = [
         ("K_stop", loop_result.stop_step),
@@ -463,7 +550,7 @@ def main() -> None:
             **loop_result.reconstructions[step].to_numpy(),
         )
     print(
-        f"trajectory of all {num_frames} frames -> "
+        f"trajectory of all {source.num_frames} frames -> "
         f"{output / 'trajectory.npz'}, {output / 'trajectory_tum.txt'}"
     )
 
@@ -490,13 +577,13 @@ def main() -> None:
 
     summary = {
         "source": args.images or args.video,
-        "timestamp_source": timestamp_source,
+        "timestamp_source": source.timestamp_source,
         "trajectory_step": result.trajectory_step,
-        "num_frames": num_frames,
-        "stream_hz": stream_hz,
-        "resolution_hw": [height, width],
-        "patches_per_frame": patches_per_frame,
-        "stride": stride,
+        "num_frames": source.num_frames,
+        "stream_hz": source.stream_hz,
+        "resolution_hw": [selection.height, selection.width],
+        "patches_per_frame": selection.patches_per_frame,
+        "stride": selection.stride,
         "num_keyframes": len(keyframes),
         "keyframe_selection": {
             key: getattr(args, key)
