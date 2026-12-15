@@ -37,6 +37,12 @@ from safetensors import SafetensorError
 from safetensors.torch import load_file
 from torch import nn
 
+from .accelerated.config import AcceleratedInference
+from .accelerated.schedule import (
+    AcceleratedSession,
+    encode_images_accelerated,
+    refine_latent_accelerated,
+)
 from .adaptive_stopping import (
     AdaptiveStopping,
     AdaptiveStoppingConfig,
@@ -189,6 +195,7 @@ class LoopMap(nn.Module):
     """
 
     memory_efficient_inference: MemoryEfficientInference | None = None
+    accelerated_inference: AcceleratedInference | None = None
     sequence_parallel_inference: SequenceParallelInference | None = None
 
     def __init__(
@@ -244,6 +251,7 @@ class LoopMap(nn.Module):
         self.patch_size = patch_size
         self.embed_dim = embed_dim
         self.patch_token_start = 1 + num_register_tokens
+        self._accelerated_session = AcceleratedSession()
         self._init_weights()
 
     def _init_weights(self) -> None:
@@ -371,6 +379,7 @@ class LoopMap(nn.Module):
         stopping = stopping or AdaptiveStoppingConfig()
         max_steps = stopping.max_steps
         decode = validated_decode_steps(decode_steps, max_steps)
+        decode_set = set(decode)
 
         replay_inputs = self.initialize_latent_state(images)
         latent_state = None
@@ -378,11 +387,24 @@ class LoopMap(nn.Module):
             stopping, images.shape[0], images.device
         )
         decoded: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        drop_undecoded = (
+            self.accelerated_inference is not None
+            or self.memory_efficient_inference is not None
+        )
 
         step = 0
         for step in range(1, max_steps + 1):
+            can_be_endpoint = adaptive_stopping.can_be_endpoint(step, max_steps)
+            retained: RetainedOutputs = (
+                "dense"
+                if (not drop_undecoded or can_be_endpoint or step in decode_set)
+                else "none"
+            )
             outputs, patch_token_start, latent_state = self.refine_latent_once(
-                images, replay_inputs, latent_state
+                images,
+                replay_inputs,
+                latent_state,
+                retained_outputs=retained,
             )
 
             is_endpoint = adaptive_stopping.update(
@@ -390,6 +412,7 @@ class LoopMap(nn.Module):
                 patch_token_start,
                 step,
                 sequence_parallel=self.sequence_parallel_inference,
+                accelerated=self.accelerated_inference is not None,
             )
 
             if is_endpoint or step in decode:
@@ -453,6 +476,12 @@ class LoopMap(nn.Module):
         sp = self.sequence_parallel_inference
         if sp is None:
             return
+        if self.accelerated_inference is not None:
+            raise ValueError(
+                "accelerated_inference does not support "
+                "sequence_parallel_inference; set accelerated_inference=None "
+                "for multi-GPU sequence parallelism."
+            )
         if self.memory_efficient_inference is None:
             raise ValueError(
                 "sequence_parallel_inference requires "
@@ -477,7 +506,22 @@ class LoopMap(nn.Module):
             num_frames,
             has_first_view=sp is None or sp.view_offset == 0,
         )
-        if self.memory_efficient_inference is not None:
+        if self.accelerated_inference is not None:
+            if self.training or self.image_encoder.training:
+                raise RuntimeError(
+                    "Accelerated LoopMap inference requires eval mode."
+                )
+            self._accelerated_session.reset()
+            original_tokens = encode_images_accelerated(
+                self.image_encoder,
+                images,
+                special_tokens.unflatten(0, (batch_size, num_frames)),
+                self.patch_size,
+                self.memory_efficient_inference,
+                self.accelerated_inference,
+                images.device,
+            )
+        elif self.memory_efficient_inference is not None:
             if self.training or self.image_encoder.training:
                 raise RuntimeError(
                     "Memory-efficient LoopMap inference requires eval mode."
@@ -506,8 +550,8 @@ class LoopMap(nn.Module):
         """Run one recurrent aggregator step without decoding geometry.
 
         `retained_outputs` names the cached layers the caller decodes
-        (`RetainedOutputs`); only memory-efficient inference drops the others,
-        the plain path returns every cached layer.
+        (`RetainedOutputs`); only memory-efficient or accelerated inference
+        drops the others, the plain path returns every cached layer.
         """
         batch_size, num_frames = images.shape[:2]
         self._require_sequence_parallel_support(num_frames)
@@ -524,6 +568,20 @@ class LoopMap(nn.Module):
             images.shape[-2] // self.patch_size,
             images.shape[-1] // self.patch_size,
         )
+        if self.accelerated_inference is not None:
+            outputs, next_latent_state = refine_latent_accelerated(
+                self.aggregator,
+                self.token_fusion,
+                original_tokens,
+                latent_state,
+                patch_grid_hw,
+                self.memory_efficient_inference,
+                self.accelerated_inference,
+                retained_outputs,
+                images.device,
+                self._accelerated_session,
+            )
+            return outputs, self.patch_token_start, next_latent_state
         if self.memory_efficient_inference is not None:
             outputs, next_latent_state = refine_latent_memory_efficient(
                 self.aggregator,

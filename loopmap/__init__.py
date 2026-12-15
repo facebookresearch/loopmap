@@ -18,12 +18,18 @@ from .inference import (
     load_images,
 )
 from .models import LoopMap
+from .models.accelerated import AcceleratedInference, AccelerateOptions
 from .models.adaptive_stopping import AdaptiveStoppingConfig
-from .models.memory_efficient_inference import MemoryEfficientInference
+from .models.memory_efficient_inference import (
+    MemoryEfficientInference,
+    MemoryOptions,
+)
 from .models.sequence_parallel_inference import SequenceParallelInference
 from .sequence_parallel import ParallelLoopMapper
 
 __all__ = [
+    "AccelerateOptions",
+    "AcceleratedInference",
     "AdaptiveStoppingConfig",
     "ImageSequence",
     "ImageTransform",
@@ -32,6 +38,7 @@ __all__ = [
     "LoopResult",
     "LoopState",
     "MemoryEfficientInference",
+    "MemoryOptions",
     "ParallelLoopMapper",
     "Reconstruction",
     "SequenceParallelInference",

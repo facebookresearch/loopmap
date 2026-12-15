@@ -108,7 +108,9 @@ mapper = LoopMapper.from_pretrained("facebook/loopmap", device="cuda")
 images = load_images(sorted(Path("frames").glob("*.jpg")))
 
 # Adaptive stopping: the primary result is K_stop, the iteration where the
-# stopping rule fires.
+# stopping rule fires. On single-GPU CUDA + Triton, accelerated inference and
+# chunked memory management are enabled automatically (accelerate="auto",
+# memory_efficient="auto").
 result = mapper.loop(images).primary
 result.camera_to_world, result.intrinsics
 result.depth, result.points
@@ -126,12 +128,22 @@ axes (+X right, +Y down, +Z forward), relative to the first view and up to a glo
 scale. See the [inference API](docs/api.md) for resize transforms, output shapes, checkpoint verification,
 and how to continue a loop after it has stopped.
 
-For long sequences, switch to the memory-efficient schedule to reduce peak GPU memory at larger frame counts:
+### Acceleration & Memory Presets
+
+`LoopMapper` exposes two consistent schedule options (`accelerate` and `memory_efficient`, both defaulting to `"auto"`),
+which can be set on the mapper or overridden per `.loop(...)` call:
 
 ```python
-from loopmap import MemoryEfficientInference
+# Default ("auto"): fused Triton kernels + hybrid dense/sparse global attention
+# ("balanced": dense up to 53,248 tokens, >= 2,560 sampled keys above) + chunked memory:
+mapper = LoopMapper.from_pretrained("facebook/loopmap", device="cuda")
 
-mapper.model.memory_efficient_inference = MemoryEfficientInference()
+# 16-24 GB consumer GPUs (automatically pairs smaller chunks & earlier host offload):
+mapper = LoopMapper.from_pretrained("facebook/loopmap", accelerate="low_vram")
+
+# Pure 1% sampled global attention at all lengths, or exact unaccelerated dense LoopMap:
+sparse_res = mapper.loop(images, accelerate="sparse").primary
+dense_res = mapper.loop(images, accelerate="off", memory_efficient="on").primary
 ```
 
 On a multi-GPU host, sequence-parallel inference splits one sequence's views across `P` GPUs (any `P >= 2`, with no
@@ -144,8 +156,9 @@ with ParallelLoopMapper.from_checkpoint("loopmap.safetensors", num_gpus=4) as sp
     result = sp.loop(images).primary
 ```
 
-All inference CLIs (`loopmap-infer`, `loopmap-demo`, `demo/demo_slam.py`, and `loopmap-benchmark-memory`) also
-accept `--num-gpus P`. Inside an existing `torchrun` process group, pass `sequence_parallel=True` to `LoopMapper.loop`.
+All inference CLIs (`loopmap-infer`, `loopmap-demo`, `demo/demo_slam.py`, and `loopmap-benchmark-memory`) accept
+`--accelerate {auto,balanced,sparse,low_vram,off}`, `--memory-efficient {auto,on,offload,low_vram,off}`, and `--num-gpus P`.
+Inside an existing `torchrun` process group, pass `sequence_parallel=True` to `LoopMapper.loop`.
 See [API](docs/api.md) and [model contracts](docs/model.md) for details.
 
 ---
@@ -199,4 +212,5 @@ LoopMap is released under the FAIR Noncommercial Research License; see [LICENSE]
 ## Acknowledgments
 
 LoopMap builds on [VGGT-Ω](https://github.com/facebookresearch/vggt-omega) and its
-[DINOv3](https://github.com/facebookresearch/dinov3) image encoder, and uses VGGT's sky segmentation in the demos.
+[DINOv3](https://github.com/facebookresearch/dinov3) image encoder, [ASAP3R](https://asap3r.github.io/) for clustered
+importance-sampled global attention in accelerated inference, and VGGT's sky segmentation in the demos.

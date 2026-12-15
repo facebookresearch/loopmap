@@ -255,8 +255,14 @@ def test_demo_script_writes_decoded_passes(
         LoopMapper,
         "from_checkpoint",
         classmethod(
-            lambda cls, checkpoint, device="cpu", model_config=None: cls(
-                tiny_model, device="cpu"
+            lambda cls, checkpoint, device="cpu", **kwargs: cls(
+                tiny_model,
+                device="cpu",
+                **{
+                    k: v
+                    for k, v in kwargs.items()
+                    if k in ("accelerate", "memory_efficient")
+                },
             )
         ),
     )

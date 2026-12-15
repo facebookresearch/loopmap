@@ -12,6 +12,7 @@
 | `loopmap/models/layers/` | `ImageEncoder` (DINOv3 patch tokens), `Aggregator` (frame / inter-frame attention, patch RoPE) and the transformer building blocks |
 | `loopmap/models/heads/` | `CameraHead` and `DenseHead` (depth) |
 | `loopmap/models/adaptive_stopping.py` | The latent-token RMSE stopping rule (`AdaptiveStoppingConfig`, `AdaptiveStopping`) |
+| `loopmap/models/accelerated/` | Fused Triton kernels and ASAP3R-style hybrid dense/sparse global attention (`AcceleratedInference`) |
 | `loopmap/models/memory_efficient_inference.py` | The chunked, optionally host-offloaded inference schedule (same results as the plain path) |
 | `loopmap/inference.py` | Image loading and the `LoopMapper` inference API |
 | `loopmap/slam.py` | Keyframe selection and camera interpolation for long sequences |

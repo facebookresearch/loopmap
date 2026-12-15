@@ -90,13 +90,16 @@ def _gloo_worker(
         world_size=world_size,
     )
     try:
-        mapper = LoopMapper.from_checkpoint(
-            checkpoint, device="cpu", model_config=TINY_MODEL_CONFIG
-        )
         schedule = MemoryEfficientInference(
             host_offload_above_patches=0 if offload else None
         )
-        mapper.model.memory_efficient_inference = schedule
+        mapper = LoopMapper.from_checkpoint(
+            checkpoint,
+            device="cpu",
+            accelerate="off",
+            memory_efficient=schedule,
+            model_config=TINY_MODEL_CONFIG,
+        )
         images = torch.load(images_path, weights_only=True)
         config = AdaptiveStoppingConfig(cutoff=cutoff, max_steps=3)
         if high_level:
@@ -168,10 +171,13 @@ def test_cpu_gloo_sequence_parallel_matches_single_rank(
 
     # Single-rank reference.
     ref_mapper = LoopMapper.from_checkpoint(
-        checkpoint, device="cpu", model_config=TINY_MODEL_CONFIG
-    )
-    ref_mapper.model.memory_efficient_inference = MemoryEfficientInference(
-        host_offload_above_patches=0 if offload else None
+        checkpoint,
+        device="cpu",
+        accelerate="off",
+        memory_efficient=MemoryEfficientInference(
+            host_offload_above_patches=0 if offload else None
+        ),
+        model_config=TINY_MODEL_CONFIG,
     )
     config = AdaptiveStoppingConfig(cutoff=cutoff, max_steps=3)
     ref = ref_mapper.loop(images, adaptive_stopping=config, decode_steps=[1, 3])
@@ -284,9 +290,12 @@ def test_cuda_sequence_parallel_mapper_matches_single_gpu(
     config = AdaptiveStoppingConfig(cutoff=0.0, max_steps=2)
 
     ref_mapper = LoopMapper.from_checkpoint(
-        checkpoint, device="cuda:0", model_config=TINY_MODEL_CONFIG
+        checkpoint,
+        device="cuda:0",
+        accelerate="off",
+        memory_efficient="on",
+        model_config=TINY_MODEL_CONFIG,
     )
-    ref_mapper.model.memory_efficient_inference = MemoryEfficientInference()
     ref = ref_mapper.loop(images, adaptive_stopping=config, decode_steps=[1, 2])
     ref_one = ref_mapper.loop(
         images[:1], adaptive_stopping=config, decode_steps=[1]

@@ -33,6 +33,8 @@ if TYPE_CHECKING:
         LoopState,
         StoppingOptions,
     )
+    from loopmap.models.accelerated import AccelerateOptions
+    from loopmap.models.memory_efficient_inference import MemoryOptions
 
 
 def _exact_int(value: int, name: str) -> int:
@@ -321,6 +323,8 @@ def run_keyframe_slam(
     max_steps: int | None = None,
     decode_steps: Sequence[int] | None = None,
     adaptive_stopping: StoppingOptions | None = None,
+    accelerate: AccelerateOptions | None = None,
+    memory_efficient: MemoryOptions | None = None,
     timestamps: np.ndarray | None = None,
     resume: LoopState | None = None,
     return_state: bool = False,
@@ -367,6 +371,11 @@ def run_keyframe_slam(
                 "expected one keyframe position per keyframe image"
             )
         timeline = _time_axis(timestamps, num_frames)
+    loop_kwargs: dict[str, object] = {}
+    if accelerate is not None:
+        loop_kwargs["accelerate"] = accelerate
+    if memory_efficient is not None:
+        loop_kwargs["memory_efficient"] = memory_efficient
     loop = model.loop(
         keyframe_images,
         max_steps=8 if (resume is None and max_steps is None) else max_steps,
@@ -374,6 +383,7 @@ def run_keyframe_slam(
         adaptive_stopping=adaptive_stopping,
         resume=resume,
         return_state=return_state,
+        **loop_kwargs,
     )
     if loop.state is not None and resume is None:
         # Own independent copies so callers changing result arrays cannot remap

@@ -53,11 +53,22 @@ from .sequence_parallel_inference import SequenceParallelInference
 # them (dense head), the final layer's camera and register tokens (camera head),
 # or none (the step only advances the latent state).
 RetainedOutputs = Literal["dense", "camera", "none"]
+MemoryPreset = Literal["auto", "on", "offload", "low_vram", "off"]
+MEMORY_EFFICIENT_PRESETS: tuple[MemoryPreset, ...] = (
+    "auto",
+    "on",
+    "offload",
+    "low_vram",
+    "off",
+)
 
 # Below this many rows per chunk, GEMM and flash-attention heuristics may pick
 # other kernels than for the unchunked call (see the module docstring), so
 # chunked results could differ in the last bits.
 MIN_CHUNK_TOKENS = 8192
+DEFAULT_OFFLOAD_ABOVE_PATCHES = 1_000_000
+LOW_VRAM_CHUNK_TOKENS = 16_384
+LOW_VRAM_OFFLOAD_ABOVE_PATCHES = 250_000
 
 
 @dataclass(frozen=True)
@@ -100,6 +111,25 @@ class MemoryEfficientInference:
             )
 
     @classmethod
+    def from_preset(cls, preset: str) -> MemoryEfficientInference | None:
+        """Construct a :class:`MemoryEfficientInference` from a preset name."""
+        if preset == "off":
+            return None
+        if preset == "on":
+            return cls(chunk_tokens=65_536, host_offload_above_patches=None)
+        if preset == "offload":
+            return cls(chunk_tokens=65_536, host_offload_above_patches=0)
+        if preset == "low_vram":
+            return cls(
+                chunk_tokens=LOW_VRAM_CHUNK_TOKENS,
+                host_offload_above_patches=LOW_VRAM_OFFLOAD_ABOVE_PATCHES,
+            )
+        raise ValueError(
+            f"Unknown memory_efficient preset {preset!r}; "
+            f"expected one of {list(MEMORY_EFFICIENT_PRESETS)}."
+        )
+
+    @classmethod
     def from_mapping(
         cls, values: Mapping[str, Any]
     ) -> MemoryEfficientInference:
@@ -120,6 +150,48 @@ class MemoryEfficientInference:
 
     def frames_per_chunk(self, tokens_per_frame: int) -> int:
         return max(1, self.chunk_tokens // tokens_per_frame)
+
+
+MemoryOptions = (
+    MemoryEfficientInference | MemoryPreset | Mapping[str, Any] | bool
+)
+
+
+def resolve_memory_efficient(
+    options: MemoryOptions,
+    *,
+    device: torch.device,
+    accelerated: Any = None,
+    sequence_parallel: bool = False,
+) -> MemoryEfficientInference | None:
+    """Resolve user-facing ``memory_efficient`` options."""
+    if options is False or options == "off":
+        return None
+    if options == "auto":
+        if device.type != "cuda" and not sequence_parallel:
+            return None
+        if accelerated is not None:
+            if getattr(accelerated, "preset", None) == "low_vram":
+                return MemoryEfficientInference.from_preset("low_vram")
+            return MemoryEfficientInference(
+                chunk_tokens=65_536,
+                host_offload_above_patches=DEFAULT_OFFLOAD_ABOVE_PATCHES,
+            )
+        if sequence_parallel:
+            return MemoryEfficientInference.from_preset("on")
+        return None
+    if isinstance(options, MemoryEfficientInference):
+        return options
+    if options is True:
+        return MemoryEfficientInference.from_preset("on")
+    if isinstance(options, str):
+        return MemoryEfficientInference.from_preset(options)
+    if isinstance(options, Mapping):
+        return MemoryEfficientInference.from_mapping(options)
+    raise ValueError(
+        "memory_efficient must be a MemoryEfficientInference, preset name, "
+        f"mapping, or bool, got {type(options).__name__}."
+    )
 
 
 def frame_chunks(num_frames: int, frames_per_chunk: int) -> Iterator[slice]:

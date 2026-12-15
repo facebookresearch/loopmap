@@ -44,6 +44,7 @@ from loopmap.inference import (
     _stopping_config,
     _validate_images,
 )
+from loopmap.models.accelerated import AccelerateOptions
 from loopmap.models.adaptive_stopping import (
     positive_int,
     validated_decode_steps,
@@ -53,7 +54,11 @@ from loopmap.models.loopmap import (
     DEFAULT_HUB_REPO_ID,
     resolve_pretrained_checkpoint,
 )
-from loopmap.models.memory_efficient_inference import MemoryEfficientInference
+from loopmap.models.memory_efficient_inference import (
+    MemoryEfficientInference,
+    MemoryOptions,
+    resolve_memory_efficient,
+)
 from loopmap.models.sequence_parallel_inference import (
     SequenceParallelInference,
     split_views,
@@ -92,10 +97,11 @@ def _run_worker(spec_path: Path) -> None:
     mapper = LoopMapper.from_checkpoint(
         spec["checkpoint"],
         device=device,
+        accelerate="off",
+        memory_efficient=MemoryEfficientInference.from_mapping(
+            spec["memory_efficient"]
+        ),
         model_config=spec["model_config"],
-    )
-    mapper.model.memory_efficient_inference = (
-        MemoryEfficientInference.from_mapping(spec["memory_efficient"])
     )
     ready_file.write_text("ok", encoding="utf-8")
     dist.init_process_group(
@@ -159,7 +165,7 @@ class ParallelLoopMapper:
         checkpoint: str | Path,
         *,
         num_gpus: int,
-        memory_efficient: MemoryEfficientInference | None = None,
+        memory_efficient: MemoryOptions = "on",
         model_config: Mapping[str, Any] | None = None,
         timeout_s: int = 3600,
     ) -> None:
@@ -183,7 +189,16 @@ class ParallelLoopMapper:
 
         self.num_gpus = num_gpus
         self.device = torch.device("cuda", 0)
-        self.memory_efficient = memory_efficient or MemoryEfficientInference()
+        resolved_me = resolve_memory_efficient(
+            "on" if memory_efficient is None else memory_efficient,
+            device=self.device,
+            sequence_parallel=True,
+        )
+        if resolved_me is None:
+            raise ValueError(
+                "ParallelLoopMapper requires memory_efficient to be enabled."
+            )
+        self.memory_efficient = resolved_me
         self._closed = False
         self._workers: list[subprocess.Popen[bytes]] = []
         self._idle = True
@@ -246,10 +261,9 @@ class ParallelLoopMapper:
             self._mapper = LoopMapper.from_checkpoint(
                 checkpoint_str,
                 device=self.device,
+                accelerate="off",
+                memory_efficient=self.memory_efficient,
                 model_config=config_dict,
-            )
-            self._mapper.model.memory_efficient_inference = (
-                self.memory_efficient
             )
             deadline = time.monotonic() + timeout_s
             while not all(path.exists() for path in ready_files):
@@ -279,7 +293,7 @@ class ParallelLoopMapper:
         checkpoint: str | Path,
         *,
         num_gpus: int,
-        memory_efficient: MemoryEfficientInference | None = None,
+        memory_efficient: MemoryOptions = "on",
         model_config: Mapping[str, Any] | None = None,
         timeout_s: int = 3600,
     ) -> ParallelLoopMapper:
@@ -297,7 +311,7 @@ class ParallelLoopMapper:
         pretrained_model_name_or_path: str | Path = DEFAULT_HUB_REPO_ID,
         *,
         num_gpus: int,
-        memory_efficient: MemoryEfficientInference | None = None,
+        memory_efficient: MemoryOptions = "on",
         filename: str = DEFAULT_CHECKPOINT_FILENAME,
         revision: str | None = None,
         cache_dir: str | Path | None = None,
@@ -329,6 +343,14 @@ class ParallelLoopMapper:
         )
 
     @property
+    def accelerated_inference(self):
+        return None
+
+    @property
+    def memory_efficient_inference(self) -> MemoryEfficientInference:
+        return self.memory_efficient
+
+    @property
     def model(self):
         return self._mapper.model
 
@@ -355,12 +377,28 @@ class ParallelLoopMapper:
         max_steps: int | None = None,
         decode_steps: Sequence[int] | None = None,
         adaptive_stopping: StoppingOptions | None = None,
+        accelerate: AccelerateOptions | None = None,
+        memory_efficient: MemoryOptions | None = None,
         resume=None,
         return_state: bool = False,
     ) -> LoopResult:
         """Run the refinement loop across all ``num_gpus`` GPUs."""
         if self._closed:
             raise RuntimeError("ParallelLoopMapper is already closed.")
+        if accelerate not in (None, False, "auto", "off"):
+            raise ValueError(
+                "ParallelLoopMapper uses multi-GPU sequence parallelism; "
+                "accelerate must be 'auto' or 'off'."
+            )
+        if memory_efficient is not None:
+            requested_me = resolve_memory_efficient(
+                memory_efficient, device=self.device, sequence_parallel=True
+            )
+            if requested_me != self.memory_efficient:
+                raise ValueError(
+                    "ParallelLoopMapper configures memory_efficient at "
+                    "construction across spawned workers."
+                )
         if resume is not None or return_state:
             raise NotImplementedError(
                 "ParallelLoopMapper does not support return_state/resume "

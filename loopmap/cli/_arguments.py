@@ -10,8 +10,27 @@ import argparse
 import math
 from pathlib import Path
 
+from loopmap.models.accelerated import ACCELERATE_PRESETS
+from loopmap.models.memory_efficient_inference import MEMORY_EFFICIENT_PRESETS
+
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 RESIZE_POLICIES = ("strict", "stretch")
+
+
+def add_schedule_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add unified ``--accelerate`` and ``--memory-efficient`` CLI flags."""
+    parser.add_argument(
+        "--accelerate",
+        choices=ACCELERATE_PRESETS,
+        default="auto",
+        help="single-GPU acceleration preset (default: auto)",
+    )
+    parser.add_argument(
+        "--memory-efficient",
+        choices=MEMORY_EFFICIENT_PRESETS,
+        default="auto",
+        help="chunked / host-offload memory schedule (default: auto)",
+    )
 
 
 def validate_device(device: str) -> str:

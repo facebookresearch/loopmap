@@ -28,8 +28,17 @@ End-to-end benchmarks of `LoopMapper.loop` on a single NVIDIA H200 (141 GB) with
 ## Reproducing the benchmark
 
 ```bash
+# Default accelerated ("balanced") + chunked memory schedule:
 loopmap-benchmark-memory --checkpoint loopmap.safetensors --tf32 \
     --frames 1 10 25 50 100 200 300 400 500 750 1000 1500 2000
+
+# Plain, Memory-efficient, or Memory-efficient + host offload dense baselines:
+loopmap-benchmark-memory --checkpoint loopmap.safetensors --tf32 \
+    --accelerate off --memory-efficient off --frames 1 10 25 50 100 200 300 400 500 750 1000 1500
+loopmap-benchmark-memory --checkpoint loopmap.safetensors --tf32 \
+    --accelerate off --memory-efficient on --frames 1 10 25 50 100 200 300 400 500 750 1000 1500 2000
+loopmap-benchmark-memory --checkpoint loopmap.safetensors --tf32 \
+    --accelerate off --memory-efficient offload --frames 1 10 25 50 100 200 300 400 500 750 1000 1500 2000
 ```
 
-Add `--memory-efficient`, `--offload`, or `--num-gpus P` for the other configurations. The command prints one JSON record per frame count (checkpoint-load peaks, peak allocated and reserved GPU memory, host input size, TF32 flags, and runtime) and stops at the first CUDA OOM.
+Pass `--accelerate {auto,balanced,sparse,low_vram,off}`, `--memory-efficient {auto,on,offload,low_vram,off}`, or `--num-gpus P` for other configurations. The command prints one JSON record per frame count (checkpoint-load peaks, peak allocated and reserved GPU memory, host input size, TF32 flags, and runtime) and stops at the first CUDA OOM.

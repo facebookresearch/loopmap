@@ -24,6 +24,7 @@ import torch
 
 from loopmap.cli._arguments import (
     RESIZE_POLICIES,
+    add_schedule_arguments,
     empty_output_directory,
     image_paths,
     nonnegative_finite,
@@ -119,6 +120,7 @@ def main() -> None:
         default=1,
         help="sequence-parallel CUDA GPUs on this host (default: 1)",
     )
+    add_schedule_arguments(parser)
     args = parser.parse_args()
     requested = args.decode_steps or []
     if requested and requested[-1] > args.max_steps:
@@ -143,14 +145,29 @@ def main() -> None:
     with ExitStack() as stack:
         try:
             if args.num_gpus > 1:
+                if args.accelerate not in ("auto", "off"):
+                    raise ValueError(
+                        "--accelerate runs on a single GPU; omit --accelerate "
+                        "or pass --accelerate off with --num-gpus > 1"
+                    )
+                sp_me = (
+                    "on"
+                    if args.memory_efficient == "auto"
+                    else args.memory_efficient
+                )
                 model = stack.enter_context(
                     ParallelLoopMapper.from_checkpoint(
-                        args.checkpoint, num_gpus=args.num_gpus
+                        args.checkpoint,
+                        num_gpus=args.num_gpus,
+                        memory_efficient=sp_me,
                     )
                 )
             else:
                 model = LoopMapper.from_checkpoint(
-                    args.checkpoint, device=args.device
+                    args.checkpoint,
+                    device=args.device,
+                    accelerate=args.accelerate,
+                    memory_efficient=args.memory_efficient,
                 )
         except (OSError, RuntimeError, ValueError) as error:
             parser.error(str(error))

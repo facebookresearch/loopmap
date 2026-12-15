@@ -20,12 +20,12 @@ from pathlib import Path
 import torch
 
 from loopmap.cli._arguments import (
+    add_schedule_arguments,
     patch_multiple,
     positive_int,
     validate_num_gpus,
 )
 from loopmap.inference import LoopMapper
-from loopmap.models.memory_efficient_inference import MemoryEfficientInference
 from loopmap.sequence_parallel import ParallelLoopMapper
 
 GIB = 1024**3
@@ -39,16 +39,6 @@ def main() -> None:
     parser.add_argument("--height", type=patch_multiple, default=416)
     parser.add_argument("--width", type=patch_multiple, default=624)
     parser.add_argument(
-        "--memory-efficient",
-        action="store_true",
-        help="run the memory-efficient schedule",
-    )
-    parser.add_argument(
-        "--offload",
-        action="store_true",
-        help="memory-efficient schedule with host offload",
-    )
-    parser.add_argument(
         "--tf32",
         action="store_true",
         help="enable CUDA matmul and cuDNN TF32 (used for README timings)",
@@ -59,6 +49,7 @@ def main() -> None:
         default=1,
         help="sequence-parallel CUDA GPUs on this host (default: 1)",
     )
+    add_schedule_arguments(parser)
     args = parser.parse_args()
 
     if not args.checkpoint.is_file():
@@ -67,6 +58,11 @@ def main() -> None:
         parser.error("this benchmark requires an available CUDA GPU")
     try:
         validate_num_gpus(args.num_gpus, "cuda")
+        if args.num_gpus > 1 and args.accelerate not in ("auto", "off"):
+            raise ValueError(
+                "--accelerate runs on a single GPU; omit --accelerate or pass "
+                "--accelerate off with --num-gpus > 1"
+            )
     except ValueError as error:
         parser.error(str(error))
     if args.tf32:
@@ -74,26 +70,32 @@ def main() -> None:
         torch.backends.cudnn.allow_tf32 = True
     torch.cuda.init()
     torch.cuda.reset_peak_memory_stats()
-    schedule = (
-        MemoryEfficientInference(host_offload_above_patches=0)
-        if args.offload
-        else MemoryEfficientInference()
-        if (args.memory_efficient or args.num_gpus > 1)
-        else None
-    )
+
     with ExitStack() as stack:
-        if args.num_gpus > 1:
-            mapper = stack.enter_context(
-                ParallelLoopMapper.from_checkpoint(
-                    args.checkpoint,
-                    num_gpus=args.num_gpus,
-                    memory_efficient=schedule,
+        try:
+            if args.num_gpus > 1:
+                sp_me = (
+                    "on"
+                    if args.memory_efficient == "auto"
+                    else args.memory_efficient
                 )
-            )
-        else:
-            mapper = LoopMapper.from_checkpoint(args.checkpoint, device="cuda")
-            if schedule is not None:
-                mapper.model.memory_efficient_inference = schedule
+                mapper = stack.enter_context(
+                    ParallelLoopMapper.from_checkpoint(
+                        args.checkpoint,
+                        num_gpus=args.num_gpus,
+                        memory_efficient=sp_me,
+                    )
+                )
+            else:
+                mapper = LoopMapper.from_checkpoint(
+                    args.checkpoint,
+                    device="cuda",
+                    accelerate=args.accelerate,
+                    memory_efficient=args.memory_efficient,
+                )
+        except (OSError, RuntimeError, ValueError) as error:
+            parser.error(str(error))
+
         torch.cuda.synchronize()
         weights_gib = torch.cuda.memory_allocated() / GIB
         load_peak_gib = torch.cuda.max_memory_allocated() / GIB
@@ -114,17 +116,26 @@ def main() -> None:
         )
         torch.cuda.synchronize()
 
+        acc_cfg = getattr(mapper, "accelerated_inference", None)
+        mem_cfg = getattr(mapper, "memory_efficient_inference", None)
         for frames in args.frames:
             gc.collect()
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats()
+            local_frames = (frames + args.num_gpus - 1) // args.num_gpus
             record = {
                 "frames": frames,
                 "size_hw": [args.height, args.width],
                 "iterations": args.iterations,
                 "num_gpus": args.num_gpus,
-                "memory_efficient": schedule is not None,
-                "offload": args.offload,
+                "accelerate": acc_cfg.preset if acc_cfg is not None else "off",
+                "memory_efficient": mem_cfg is not None,
+                "offload": (
+                    mem_cfg is not None
+                    and mem_cfg.offloads(
+                        local_frames * (args.height // 16) * (args.width // 16)
+                    )
+                ),
                 "tf32": {
                     "matmul": bool(torch.backends.cuda.matmul.allow_tf32),
                     "cudnn": bool(torch.backends.cudnn.allow_tf32),
