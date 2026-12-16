@@ -248,14 +248,30 @@ and multi-session reconstruction, merging separately solved sessions.
 Incremental and hierarchical results stay within 5% of its global accuracy, and it beats
 Solv3R, a concurrent looped solver trained for these settings, in every entry.
 
-00:07:06.886 --> 00:07:13.625
+00:07:06.400 --> 00:07:15.685
+What about runtime and memory? Because LoopMap re-runs the VGGT-Ω backbone across
+iterations, a naive dense implementation scales quadratically with view count.
+
+00:07:16.035 --> 00:07:28.838
+Without any retraining, we combine fused Triton kernels, importance-sampled global attention
+with cross-pass centroid warm-starting, and 8-bit weights—cutting model memory to 1.8 GB.
+
+00:07:29.188 --> 00:07:43.359
+Remarkably, looping VGGT-Ω 4–15 times is faster than a single dense pass of VGGT-Ω:
+2.1× less compute on short clips, up to 9.2× less on long sequences, and 5.1× faster SLAM.
+
+00:07:43.709 --> 00:07:54.725
+At 1,000 views—where a single pass of VGGT-Ω runs out of memory on an 80 GB GPU—
+Accelerated LoopMap finishes in under 2 minutes and fits on a 24 GB card.
+
+00:07:56.286 --> 00:08:03.025
 In short, LoopMap beats every optimization-based and feedforward baseline on short clips
 and long sequences, by a large margin.
 
-00:07:13.975 --> 00:07:20.757
+00:08:03.375 --> 00:08:10.157
 This holds for both camera accuracy and dense geometry, and on SLAM, it is the best or
 second-best method on every benchmark.
 
-00:07:21.107 --> 00:07:28.794
+00:08:10.507 --> 00:08:18.194
 Looping a pretrained feedforward model adds test-time compute where the problem needs
 it, and lets the network refine its reconstruction like an optimizer.

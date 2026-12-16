@@ -557,6 +557,68 @@ details.allk .allk-count {
   .widget-head { padding: 16px 18px 14px; }
   .widget-detail-body { padding: 14px 16px 18px; }
 }
+
+/* ---------- Acceleration & Memory (#efficiency) + 4-step .flow ---------- */
+.flow {
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr);
+}
+.flow-step { padding: 16px 16px 14px; }
+@media (max-width: 960px) {
+  .flow { grid-template-columns: 1fr; }
+  .flow-arrow { transform: rotate(90deg); justify-self: center; line-height: 1; }
+}
+.hs-eff-callout {
+  margin-top: 10px; display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px 12px;
+  padding: 7px 16px; border-radius: 999px;
+  background: var(--accent-soft); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.hs-eff-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex: none; }
+.hs-eff-text { font: 600 14.5px var(--sans); color: var(--accent); letter-spacing: -0.01em; }
+.hs-eff-link {
+  font: 600 12.5px var(--sans); color: #fff; background: var(--accent);
+  padding: 3px 10px; border-radius: 999px; text-decoration: none; transition: filter .14s;
+}
+.hs-eff-link:hover { filter: brightness(0.92); text-decoration: none; }
+.eff-svg { display: block; width: 100%; height: auto; }
+.eff-line-accel { stroke: var(--accent); stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+.eff-dot-accel { fill: var(--accent); stroke: var(--surface); stroke-width: 1.5; }
+.eff-lbl-accel { font: 600 11.5px var(--sans); fill: var(--accent); }
+.eff-line-dense { stroke: var(--faint); stroke-width: 2; stroke-dasharray: 5 3.5; }
+.eff-dot-dense { fill: var(--faint); stroke: var(--surface); stroke-width: 1.2; }
+.eff-lbl-dense { font: 500 10.8px var(--sans); fill: var(--muted); }
+.eff-dot-vggt { fill: var(--baseline); stroke: var(--surface); stroke-width: 1.6; }
+.eff-lbl-vggt { font: 600 11.2px var(--sans); fill: var(--baseline); }
+.eff-dot-base { fill: var(--muted); opacity: 0.72; }
+.eff-lbl-base { font: 400 10.4px var(--sans); fill: var(--muted); }
+.eff-arrow { stroke: var(--accent); stroke-width: 1.8; stroke-dasharray: 4 2.5; }
+.eff-arrow-head { fill: var(--accent); }
+.eff-shift-txt { font: 600 11px var(--mono); fill: var(--accent); }
+.eff-kpis {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  border-bottom: 1px solid var(--border);
+}
+.eff-kpi { padding: 16px 18px; display: flex; flex-direction: column; gap: 4px; }
+.eff-kpi + .eff-kpi { border-left: 1px solid var(--border); }
+.eff-kpi-num { font: 700 24px var(--mono); color: var(--accent); letter-spacing: -0.02em; }
+.eff-kpi-lbl { font: 600 13px var(--sans); color: var(--text); }
+.eff-kpi-sub { font: 400 12px var(--mono); color: var(--muted); }
+.eff-mem-bars { padding: 20px 24px 10px; display: flex; flex-direction: column; gap: 12px; }
+.eff-bar-row { display: grid; grid-template-columns: 190px 1fr; align-items: center; gap: 14px; font-size: 13.5px; }
+.eff-bar-track { position: relative; height: 28px; background: var(--surface-2); border-radius: 7px; overflow: hidden; border: 1px solid var(--border); }
+.eff-bar-fill { height: 100%; display: flex; align-items: center; padding: 0 12px; font: 600 12px var(--mono); color: #fff; white-space: nowrap; border-radius: 6px; }
+.eff-jump-btn {
+  display: inline-flex; align-items: center; gap: 6px; margin-left: 10px; padding: 4px 11px;
+  border-radius: 999px; border: 1px solid var(--accent); background: var(--accent-soft);
+  color: var(--accent); font: 600 12px var(--sans); cursor: pointer;
+}
+.eff-jump-btn:hover { filter: brightness(0.96); }
+@media (max-width: 860px) {
+  .eff-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .eff-kpi:nth-child(2n+1) { border-left: 0; }
+  .eff-kpi:nth-child(n+3) { border-top: 1px solid var(--border); }
+  .eff-bar-row { grid-template-columns: 1fr; gap: 4px; }
+}
+
 </style>
 <script>try{if(localStorage.getItem('loopmap-theme')==='dark')document.documentElement.classList.add('dark');}catch(e){}</script>
 <script src="qualitative/assets/lib/loopmap-viewer.js?v=r912" defer></script>
@@ -573,6 +635,7 @@ details.allk .allk-count {
         <li><a href="#architecture">Method</a></li>
         <li><a href="#recon-intro">3D reconstructions</a><ol><li><a href="#lc-kitti-1024">KITTI 00: 1,024 views</a></li><li><a href="#lc-lamar-lin-512">LaMAR LIN: phone video, 512 views</a></li><li><a href="#lc-spires-christchurch-256">Oxford Spires Christ Church 02: 256 views</a></li><li><a href="#lc-smerf-berlin-128">SMERF Berlin: 128 views</a></li><li><a href="#lc-vbr-spagna-1024">VBR Spagna: 1,024 views</a></li><li><a href="#lc-lamar-hge-1024">LaMAR HGE: 1,024 views</a></li></ol></li>
         <li><a href="#paradigms-intro">SfM paradigms</a><ol><li><a href="#par-grande">CroCoDL ARCHE_GRANDE</a></li><li><a href="#par-d2">CroCoDL ARCHE_D2</a></li></ol></li>
+        <li><a href="#efficiency">Efficiency</a></li>
         <li><a href="#benchmarks-intro">Benchmarks</a></li>
         <li><a href="#citation">Citation</a></li>
       </ul>
@@ -686,6 +749,7 @@ details.allk .allk-count {
     </div>
     <div class="widget-foot-center">
       <p class="caption">Looping a pretrained feedforward model adds test-time compute where the problem needs it, enabling iterative refinement in latent space.</p>
+      <div class="hs-eff-callout"><span class="hs-eff-dot" aria-hidden="true"></span><span class="hs-eff-text">Faster &amp; lighter than single-pass VGGT-&Omega; despite looping its backbone.</span><a class="hs-eff-link" href="#efficiency">Compute &amp; memory scaling &darr;</a></div>
     </div>
   </div>
 </section>
@@ -704,12 +768,12 @@ details.allk .allk-count {
   <h2>Explainer video</h2>
   <div class="widget">
     <div class="video-wrap">
-      <video controls playsinline preload="metadata" crossorigin="anonymous" poster="assets/video_poster.jpg?v=r912" src="assets/loopmap_explainer.mp4?v=r912">
-        <track kind="subtitles" src="assets/loopmap_explainer.vtt?v=r912" srclang="en" label="English">
+      <video controls playsinline preload="metadata" crossorigin="anonymous" poster="assets/video_poster.jpg?v=r913" src="assets/loopmap_explainer.mp4?v=r913">
+        <track kind="subtitles" src="assets/loopmap_explainer.vtt?v=r913" srclang="en" label="English">
       </video>
     </div>
     <div class="widget-foot-center">
-      <p class="caption"><strong>LoopMap explainer video</strong> (7:33) &mdash; motivation, architecture, interactive refinements, and benchmark comparisons.</p>
+      <p class="caption"><strong>LoopMap explainer video</strong> (8:22) &mdash; motivation, architecture, interactive refinements, training-free acceleration &amp; memory scaling, and benchmark comparisons.</p>
     </div>
   </div>
 </section>
@@ -735,6 +799,12 @@ details.allk .allk-count {
       <div class="card-num">03 &middot; Adaptive Stop</div>
       <h4>Test-time compute allocation</h4>
       <p>Stop automatically once the latent-token update falls below threshold &mdash; fast on easy scenes, deeper refinement on hard view graphs.</p>
+    </div>
+    <div class="flow-arrow" aria-hidden="true">&rarr;</div>
+    <div class="flow-step">
+      <div class="card-num">04 &middot; Accelerate &amp; Quantize</div>
+      <h4>Faster than a single dense pass</h4>
+      <p>Hybrid ASAP3R 1% global attention with centroid warm-starting, fused Triton kernels, and W8A16 trunk weights (1.8&nbsp;GB) are enabled by default without retraining.</p>
     </div>
   </div>
   <div class="widget">
@@ -822,6 +892,95 @@ details.allk .allk-count {
 <div class="detail-head"><h4 id="par-d2-incremental">CroCoDL ARCHE_D2: Incremental</h4></div><p class="caption">Same session, 77 views. AUC@1/5/30: <strong>35.6 / 83.6 / 97.1</strong>.</p></div><div class="rc-detail" data-eid="par-d2-hierarchical" hidden>
 <div class="detail-head"><h4 id="par-d2-hierarchical">CroCoDL ARCHE_D2: Hierarchical</h4></div><p class="caption">Same session, 77 views. AUC@1/5/30: <strong>14.8 / 40.6 / 49.1</strong>.</p></div><div class="rc-detail" data-eid="par-d2-multi" hidden>
 <div class="detail-head"><h4 id="par-d2-multi">CroCoDL ARCHE_D2: Multi-session</h4></div><p class="caption">5 sessions, 278 views. Cross-session AUC@1/5/30: merged <strong>53.1 / 88.7 / 98.0</strong>, joint 51.2 / 88.4 / 98.0, before merging 0.0 / 0.4 / 8.8.</p></div>
+    </div>
+  </div>
+</section>
+
+
+<section class="wrap-wide" id="efficiency">
+  <div class="kicker">Training-free acceleration &amp; quantization</div>
+  <h2>Faster &amp; lighter than single-pass VGGT-&Omega; &mdash; despite looping it</h2>
+  <p class="lead">By combining hybrid dense / <a href="https://asap3r.github.io/" target="_blank" rel="noopener">ASAP3R</a> 1% importance-sampled global attention (with cross-pass centroid warm-starting), fused Triton LayerNorm/RoPE/MLP kernels, and per-channel <code>W8A16</code> trunk weights (<strong>4.3&nbsp;&rarr;&nbsp;1.8&nbsp;GB</strong>), multi-pass <strong>LoopMap</strong> uses less compute and GPU memory than a single feedforward pass of VGGT-&Omega; &mdash; on the exact same checkpoint with zero accuracy loss.</p>
+  <div class="widget results-widget">
+    <div class="eff-kpis">
+      <div class="eff-kpi">
+        <span class="eff-kpi-num">9.2&times;</span>
+        <span class="eff-kpi-lbl">Fewer FLOPs than 1-pass VGGT-&Omega;</span>
+        <span class="eff-kpi-sub">512&ndash;2,048v (K=4) &middot; +47.3 AUC@5&deg;</span>
+      </div>
+      <div class="eff-kpi">
+        <span class="eff-kpi-num">21&times; / 29&times;</span>
+        <span class="eff-kpi-lbl">Faster than Dense LoopMap</span>
+        <span class="eff-kpi-sub">1,024 / 2,048 views on 1&times; A100</span>
+      </div>
+      <div class="eff-kpi">
+        <span class="eff-kpi-num">22 GB</span>
+        <span class="eff-kpi-lbl">1,000 Views on One 24 GB GPU</span>
+        <span class="eff-kpi-sub">1-pass VGGT-&Omega; OOMs 80 GB (88 GB)</span>
+      </div>
+      <div class="eff-kpi">
+        <span class="eff-kpi-num">16.3 FPS</span>
+        <span class="eff-kpi-lbl">Monocular SLAM (1&times; H100, K=4)</span>
+        <span class="eff-kpi-sub">5.1&times; faster than VGGT-&Omega; SLAM</span>
+      </div>
+    </div>
+    <div class="results-controls">
+      <div class="seg" role="tablist" aria-label="Efficiency views">
+        <button type="button" role="tab" aria-selected="true" data-etab="lc">Long Context (512&ndash;2,048v)</button>
+        <button type="button" role="tab" aria-selected="false" data-etab="tdx">TDX (2&ndash;256v)</button>
+        <button type="button" role="tab" aria-selected="false" data-etab="slam">SLAM (Throughput)</button>
+        <button type="button" role="tab" aria-selected="false" data-etab="mem">Runtime &amp; GPU Memory</button>
+      </div>
+      <span class="mono-pill">left &amp; up is better &middot; same facebook/loopmap weights</span>
+    </div>
+    <div class="table-wrap" data-epanel="lc">
+      <div style="padding: 12px 16px 4px;"><svg class="eff-svg" viewBox="0 0 940 400" role="img" aria-label="Long-Context Mean Compute across 512 / 1,024 / 2,048 Views (PFLOPs, log scale)"><line x1="76" y1="336.0" x2="908" y2="336.0" class="bc-grid"/><text x="66" y="336.0" text-anchor="end" dominant-baseline="central" class="bc-ytick">0%</text><line x1="76" y1="269.0" x2="908" y2="269.0" class="bc-grid"/><text x="66" y="269.0" text-anchor="end" dominant-baseline="central" class="bc-ytick">20%</text><line x1="76" y1="202.1" x2="908" y2="202.1" class="bc-grid"/><text x="66" y="202.1" text-anchor="end" dominant-baseline="central" class="bc-ytick">40%</text><line x1="76" y1="135.1" x2="908" y2="135.1" class="bc-grid"/><text x="66" y="135.1" text-anchor="end" dominant-baseline="central" class="bc-ytick">60%</text><line x1="76" y1="68.2" x2="908" y2="68.2" class="bc-grid"/><text x="66" y="68.2" text-anchor="end" dominant-baseline="central" class="bc-ytick">80%</text><line x1="115.4" y1="28" x2="115.4" y2="336" class="bc-grid" stroke-dasharray="3 3"/><text x="115.4" y="354" text-anchor="middle" class="bc-ytick">5 PF</text><line x1="250.7" y1="28" x2="250.7" y2="336" class="bc-grid" stroke-dasharray="3 3"/><text x="250.7" y="354" text-anchor="middle" class="bc-ytick">17 PF</text><line x1="390.1" y1="28" x2="390.1" y2="336" class="bc-grid" stroke-dasharray="3 3"/><text x="390.1" y="354" text-anchor="middle" class="bc-ytick">60 PF</text><line x1="496.4" y1="28" x2="496.4" y2="336" class="bc-grid" stroke-dasharray="3 3"/><text x="496.4" y="354" text-anchor="middle" class="bc-ytick">157 PF</text><line x1="649.3" y1="28" x2="649.3" y2="336" class="bc-grid" stroke-dasharray="3 3"/><text x="649.3" y="354" text-anchor="middle" class="bc-ytick">626 PF</text><line x1="794.6" y1="28" x2="794.6" y2="336" class="bc-grid" stroke-dasharray="3 3"/><text x="794.6" y="354" text-anchor="middle" class="bc-ytick">2.3 EF</text><line x1="76" y1="28" x2="76" y2="336" class="bc-base"/><line x1="76" y1="336" x2="908" y2="336" class="bc-base"/><text x="492.0" y="390" text-anchor="middle" class="bc-ylabel">Long-Context Mean Compute across 512 / 1,024 / 2,048 Views (PFLOPs, log scale)</text><text x="18" y="182.0" text-anchor="middle" transform="rotate(-90 18 182.0)" class="bc-ylabel">Pose AUC@5° (%)</text><circle cx="496.4" cy="237.6" r="6.2" class="eff-dot-vggt"/><text x="496.4" y="254.6" text-anchor="middle" class="eff-lbl-vggt">VGGT-Ω (1 pass)</text><circle cx="302.2" cy="177.6" r="4.4" class="eff-dot-base"/><text x="302.2" y="193.6" text-anchor="middle" class="eff-lbl-base">LoopViM</text><circle cx="489.2" cy="198.4" r="4.4" class="eff-dot-base"/><text x="457.2" y="202.4" text-anchor="middle" class="eff-lbl-base">DVLT R16</text><circle cx="548.7" cy="232.6" r="4.4" class="eff-dot-base"/><text x="568.7" y="226.6" text-anchor="middle" class="eff-lbl-base">Pi3</text><circle cx="510.9" cy="288.8" r="4.4" class="eff-dot-base"/><text x="474.9" y="292.8" text-anchor="middle" class="eff-lbl-base">MapAnything</text><circle cx="583.5" cy="290.1" r="4.4" class="eff-dot-base"/><text x="609.5" y="294.1" text-anchor="middle" class="eff-lbl-base">DA3-G</text><circle cx="593.6" cy="274.4" r="4.4" class="eff-dot-base"/><text x="617.6" y="268.4" text-anchor="middle" class="eff-lbl-base">VGGT</text><polyline points="496.4,136.1 649.4,77.5 794.6,70.5" fill="none" class="eff-line-dense"/><circle cx="496.4" cy="136.1" r="4.2" class="eff-dot-dense"/><text x="496.4" y="152.1" text-anchor="middle" class="eff-lbl-dense">K=1</text><circle cx="649.4" cy="77.5" r="4.2" class="eff-dot-dense"/><text x="649.4" y="93.5" text-anchor="middle" class="eff-lbl-dense">K=4</text><circle cx="794.6" cy="70.5" r="5.5" class="eff-dot-dense"/><text x="794.6" y="86.5" text-anchor="middle" class="eff-lbl-dense">Adaptive</text><line x1="784.6" y1="71.7" x2="402.8" y2="71.7" class="eff-arrow"/><polygon points="396.8,71.7 405.8,67.2 405.8,76.2" class="eff-arrow-head"/><text x="591.7" y="62.7" text-anchor="middle" class="eff-shift-txt">39× fewer FLOPs vs. Dense</text><polyline points="119.8,136.5 250.7,79.2 388.8,72.9" fill="none" class="eff-line-accel"/><polygon points="119.8,130.7 125.6,136.5 119.8,142.3 114.0,136.5" class="eff-dot-accel"/><text x="119.8" y="124.5" text-anchor="middle" class="eff-lbl-accel">K=1</text><polygon points="250.7,73.4 256.5,79.2 250.7,85.0 244.9,79.2" class="eff-dot-accel"/><text x="250.7" y="66.2" text-anchor="middle" class="eff-lbl-accel">K=4 (9.2× < VGGT-Ω)</text><polygon points="388.8,65.7 396.0,72.9 388.8,80.1 381.6,72.9" class="eff-dot-accel"/><text x="406.8" y="90.9" text-anchor="middle" class="eff-lbl-accel">Adaptive (2.6× < VGGT-Ω)</text></svg></div>
+      <p class="subtle-note" style="margin-top:6px;">Across 512 / 1,024 / 2,048 views (15 datasets), <strong>Accelerated LoopMap</strong> at <i>K</i>=4 uses <strong>17.0&nbsp;PFLOPs</strong> vs. <strong>156.9&nbsp;PFLOPs</strong> for a single pass of VGGT-&Omega; (<strong>9.2&times; less compute</strong>, 76.7% vs. 29.4% Pose AUC@5&deg;), and even at adaptive <i>K</i>&approx;15 uses <strong>2.6&times; less compute</strong> (59.3&nbsp;PFLOPs, 78.6% AUC@5&deg;) &mdash; a <strong>39&times; reduction</strong> over Dense LoopMap.</p>
+    </div>
+    <div class="table-wrap" data-epanel="tdx" hidden>
+      <div style="padding: 12px 16px 4px;"><svg class="eff-svg" viewBox="0 0 940 400" role="img" aria-label="TDX Mean Compute per Sample across 2–256 Views (TFLOPs, log scale)"><line x1="76" y1="316.8" x2="908" y2="316.8" class="bc-grid"/><text x="66" y="316.8" text-anchor="end" dominant-baseline="central" class="bc-ytick">30%</text><line x1="76" y1="244.6" x2="908" y2="244.6" class="bc-grid"/><text x="66" y="244.6" text-anchor="end" dominant-baseline="central" class="bc-ytick">45%</text><line x1="76" y1="172.4" x2="908" y2="172.4" class="bc-grid"/><text x="66" y="172.4" text-anchor="end" dominant-baseline="central" class="bc-ytick">60%</text><line x1="76" y1="100.2" x2="908" y2="100.2" class="bc-grid"/><text x="66" y="100.2" text-anchor="end" dominant-baseline="central" class="bc-ytick">75%</text><line x1="76" y1="28.0" x2="908" y2="28.0" class="bc-grid"/><text x="66" y="28.0" text-anchor="end" dominant-baseline="central" class="bc-ytick">90%</text><line x1="113.5" y1="28" x2="113.5" y2="336" class="bc-grid" stroke-dasharray="3 3"/><text x="113.5" y="354" text-anchor="middle" class="bc-ytick">150 TF</text><line x1="211.2" y1="28" x2="211.2" y2="336" class="bc-grid" stroke-dasharray="3 3"/><text x="211.2" y="354" text-anchor="middle" class="bc-ytick">300 TF</text><line x1="308.9" y1="28" x2="308.9" y2="336" class="bc-grid" stroke-dasharray="3 3"/><text x="308.9" y="354" text-anchor="middle" class="bc-ytick">600 TF</text><line x1="406.7" y1="28" x2="406.7" y2="336" class="bc-grid" stroke-dasharray="3 3"/><text x="406.7" y="354" text-anchor="middle" class="bc-ytick">1.2 PF</text><line x1="510.2" y1="28" x2="510.2" y2="336" class="bc-grid" stroke-dasharray="3 3"/><text x="510.2" y="354" text-anchor="middle" class="bc-ytick">2.5 PF</text><line x1="607.9" y1="28" x2="607.9" y2="336" class="bc-grid" stroke-dasharray="3 3"/><text x="607.9" y="354" text-anchor="middle" class="bc-ytick">5 PF</text><line x1="762.8" y1="28" x2="762.8" y2="336" class="bc-grid" stroke-dasharray="3 3"/><text x="762.8" y="354" text-anchor="middle" class="bc-ytick">15 PF</text><line x1="882.3" y1="28" x2="882.3" y2="336" class="bc-grid" stroke-dasharray="3 3"/><text x="882.3" y="354" text-anchor="middle" class="bc-ytick">35 PF</text><line x1="76" y1="28" x2="76" y2="336" class="bc-base"/><line x1="76" y1="336" x2="908" y2="336" class="bc-base"/><text x="492.0" y="390" text-anchor="middle" class="bc-ylabel">TDX Mean Compute per Sample across 2–256 Views (TFLOPs, log scale)</text><text x="18" y="182.0" text-anchor="middle" transform="rotate(-90 18 182.0)" class="bc-ylabel">Pose AUC@5° (%)</text><circle cx="388.8" cy="218.1" r="6.2" class="eff-dot-vggt"/><text x="350.8" y="233.1" text-anchor="middle" class="eff-lbl-vggt">VGGT-Ω (1 pass)</text><circle cx="186.1" cy="184.9" r="4.4" class="eff-dot-base"/><text x="186.1" y="200.9" text-anchor="middle" class="eff-lbl-base">LoopViM</text><circle cx="372.8" cy="203.7" r="4.4" class="eff-dot-base"/><text x="336.8" y="197.7" text-anchor="middle" class="eff-lbl-base">DVLT R16</text><circle cx="446.8" cy="227.2" r="4.4" class="eff-dot-base"/><text x="428.8" y="243.2" text-anchor="middle" class="eff-lbl-base">Pi3</text><circle cx="458.4" cy="216.2" r="4.4" class="eff-dot-base"/><text x="484.4" y="220.2" text-anchor="middle" class="eff-lbl-base">Pi3X</text><circle cx="478.4" cy="203.7" r="4.4" class="eff-dot-base"/><text x="506.4" y="197.7" text-anchor="middle" class="eff-lbl-base">DA3-G</text><circle cx="408.8" cy="303.3" r="4.4" class="eff-dot-base"/><text x="408.8" y="319.3" text-anchor="middle" class="eff-lbl-base">MapAnything</text><circle cx="492.4" cy="269.1" r="4.4" class="eff-dot-base"/><text x="492.4" y="285.1" text-anchor="middle" class="eff-lbl-base">VGGT</text><polyline points="388.8,128.6 578.5,85.8 751.7,82.9 869.9,84.3" fill="none" class="eff-line-dense"/><circle cx="388.8" cy="128.6" r="4.2" class="eff-dot-dense"/><text x="388.8" y="144.6" text-anchor="middle" class="eff-lbl-dense">K=1</text><circle cx="578.5" cy="85.8" r="4.2" class="eff-dot-dense"/><text x="578.5" y="101.8" text-anchor="middle" class="eff-lbl-dense">K=4</text><circle cx="751.7" cy="82.9" r="5.5" class="eff-dot-dense"/><text x="751.7" y="98.9" text-anchor="middle" class="eff-lbl-dense">Adaptive</text><circle cx="869.9" cy="84.3" r="4.2" class="eff-dot-dense"/><text x="869.9" y="100.3" text-anchor="middle" class="eff-lbl-dense">K=32</text><line x1="741.7" y1="82.9" x2="462.1" y2="82.9" class="eff-arrow"/><polygon points="456.1,82.9 465.1,78.4 465.1,87.4" class="eff-arrow-head"/><text x="599.9" y="73.9" text-anchor="middle" class="eff-shift-txt">8.6× fewer FLOPs vs. Dense</text><polyline points="134.4,128.6 286.9,85.8 448.1,82.9" fill="none" class="eff-line-accel"/><polygon points="134.4,122.8 140.2,128.6 134.4,134.4 128.6,128.6" class="eff-dot-accel"/><text x="134.4" y="116.6" text-anchor="middle" class="eff-lbl-accel">K=1</text><polygon points="286.9,80.0 292.7,85.8 286.9,91.5 281.1,85.8" class="eff-dot-accel"/><text x="286.9" y="72.8" text-anchor="middle" class="eff-lbl-accel">K=4 (2.1× < VGGT-Ω)</text><polygon points="448.1,75.7 455.3,82.9 448.1,90.1 440.9,82.9" class="eff-dot-accel"/><text x="448.1" y="69.9" text-anchor="middle" class="eff-lbl-accel">Adaptive (78.6%)</text></svg></div>
+      <p class="subtle-note" style="margin-top:6px;">Across 23 TDX datasets (202k samples, 2&ndash;256 views), <strong>Accelerated LoopMap</strong> runs exact fused dense attention up to 53,248 tokens (&le;&nbsp;51 views) and clustered importance sampling above &mdash; using <strong>2.1&times; fewer FLOPs than single-pass VGGT-&Omega;</strong> at <i>K</i>=4 (513 vs. 1,057&nbsp;TFLOPs) while improving Pose AUC@5&deg; from 50.5% to <strong>78.0%</strong> (78.6% at adaptive stop, matching Dense LoopMap).</p>
+    </div>
+    <div class="table-wrap" data-epanel="slam" hidden>
+      <div style="padding: 12px 16px 4px;"><svg class="eff-svg" viewBox="0 0 940 400" role="img" aria-label="1× H100 Latency & Throughput per Frame across 180 SLAM Sequences (log scale)"><line x1="76" y1="326.4" x2="908" y2="326.4" class="bc-grid"/><text x="66" y="326.4" text-anchor="end" dominant-baseline="central" class="bc-ytick">20%</text><line x1="76" y1="254.2" x2="908" y2="254.2" class="bc-grid"/><text x="66" y="254.2" text-anchor="end" dominant-baseline="central" class="bc-ytick">35%</text><line x1="76" y1="182.0" x2="908" y2="182.0" class="bc-grid"/><text x="66" y="182.0" text-anchor="end" dominant-baseline="central" class="bc-ytick">50%</text><line x1="76" y1="109.8" x2="908" y2="109.8" class="bc-grid"/><text x="66" y="109.8" text-anchor="end" dominant-baseline="central" class="bc-ytick">65%</text><line x1="76" y1="37.6" x2="908" y2="37.6" class="bc-grid"/><text x="66" y="37.6" text-anchor="end" dominant-baseline="central" class="bc-ytick">80%</text><line x1="124.3" y1="28" x2="124.3" y2="336" class="bc-grid" stroke-dasharray="3 3"/><text x="124.3" y="354" text-anchor="middle" class="bc-ytick">18 ms (56 FPS)</text><line x1="269.6" y1="28" x2="269.6" y2="336" class="bc-grid" stroke-dasharray="3 3"/><text x="269.6" y="354" text-anchor="middle" class="bc-ytick">61 ms (16.3 FPS)</text><line x1="376.7" y1="28" x2="376.7" y2="336" class="bc-grid" stroke-dasharray="3 3"/><text x="376.7" y="354" text-anchor="middle" class="bc-ytick">150 ms (6.7 FPS)</text><line x1="499.3" y1="28" x2="499.3" y2="336" class="bc-grid" stroke-dasharray="3 3"/><text x="499.3" y="354" text-anchor="middle" class="bc-ytick">420 ms (2.4 FPS)</text><line x1="622.3" y1="28" x2="622.3" y2="336" class="bc-grid" stroke-dasharray="3 3"/><text x="622.3" y="354" text-anchor="middle" class="bc-ytick">1.18 s (0.85 FPS)</text><line x1="861.7" y1="28" x2="861.7" y2="336" class="bc-grid" stroke-dasharray="3 3"/><text x="861.7" y="354" text-anchor="middle" class="bc-ytick">8.8 s (0.11 FPS)</text><line x1="76" y1="28" x2="76" y2="336" class="bc-base"/><line x1="76" y1="336" x2="908" y2="336" class="bc-base"/><text x="492.0" y="390" text-anchor="middle" class="bc-ylabel">1× H100 Latency & Throughput per Frame across 180 SLAM Sequences (log scale)</text><text x="18" y="182.0" text-anchor="middle" transform="rotate(-90 18 182.0)" class="bc-ylabel">Localization AUC (%)</text><circle cx="464.1" cy="153.6" r="6.2" class="eff-dot-vggt"/><text x="538.1" y="158.6" text-anchor="middle" class="eff-lbl-vggt">AMB3R (VGGT-Ω, 3.2 FPS)</text><circle cx="450.4" cy="130.0" r="4.4" class="eff-dot-base"/><text x="406.4" y="122.0" text-anchor="middle" class="eff-lbl-base">AMB3R (DA3)</text><circle cx="548.1" cy="104.0" r="4.4" class="eff-dot-base"/><text x="522.1" y="96.0" text-anchor="middle" class="eff-lbl-base">VidMap</text><circle cx="290.7" cy="137.7" r="4.4" class="eff-dot-base"/><text x="318.7" y="141.7" text-anchor="middle" class="eff-lbl-base">Xtream</text><circle cx="255.3" cy="151.2" r="4.4" class="eff-dot-base"/><text x="235.3" y="167.2" text-anchor="middle" class="eff-lbl-base">Pi4</text><circle cx="326.5" cy="187.3" r="4.4" class="eff-dot-base"/><text x="362.5" y="191.3" text-anchor="middle" class="eff-lbl-base">MetricTrail</text><circle cx="449.4" cy="197.9" r="4.4" class="eff-dot-base"/><text x="415.4" y="201.9" text-anchor="middle" class="eff-lbl-base">LoopViM</text><circle cx="319.2" cy="306.6" r="4.4" class="eff-dot-base"/><text x="347.2" y="310.6" text-anchor="middle" class="eff-lbl-base">VGGT-μ</text><polyline points="458.3,158.9 622.2,79.5 861.7,77.6" fill="none" class="eff-line-dense"/><circle cx="458.3" cy="158.9" r="4.2" class="eff-dot-dense"/><text x="458.3" y="174.9" text-anchor="middle" class="eff-lbl-dense">K=1</text><circle cx="622.2" cy="79.5" r="4.2" class="eff-dot-dense"/><text x="622.2" y="95.5" text-anchor="middle" class="eff-lbl-dense">K=4 (0.85 FPS)</text><circle cx="861.7" cy="77.6" r="5.5" class="eff-dot-dense"/><text x="861.7" y="93.6" text-anchor="middle" class="eff-lbl-dense">Adaptive (0.11 FPS)</text><line x1="851.7" y1="77.8" x2="513.4" y2="77.8" class="eff-arrow"/><polygon points="507.4,77.8 516.4,73.3 516.4,82.3" class="eff-arrow-head"/><text x="680.5" y="68.8" text-anchor="middle" class="eff-shift-txt">21× faster vs. Dense</text><polyline points="123.6,158.4 270.2,80.0 499.4,78.1" fill="none" class="eff-line-accel"/><polygon points="123.6,152.6 129.4,158.4 123.6,164.2 117.8,158.4" class="eff-dot-accel"/><text x="149.6" y="175.4" text-anchor="middle" class="eff-lbl-accel">K=1 (55.9 FPS)</text><polygon points="270.2,74.2 276.0,80.0 270.2,85.8 264.4,80.0" class="eff-dot-accel"/><text x="286.2" y="67.0" text-anchor="middle" class="eff-lbl-accel">K=4 (16.3 FPS · 5.1× > VGGT-Ω)</text><polygon points="499.4,70.9 506.6,78.1 499.4,85.3 492.2,78.1" class="eff-dot-accel"/><text x="499.4" y="65.1" text-anchor="middle" class="eff-lbl-accel">Adaptive (2.4 FPS)</text></svg></div>
+      <p class="subtle-note" style="margin-top:6px;">On 180 monocular SLAM localization sequences (1&times;&nbsp;H100), <strong>Accelerated LoopMap</strong> reaches <strong>16.3&nbsp;FPS</strong> at <i>K</i>=4 (19.2&times; faster than Dense LoopMap and <strong>5.1&times; faster</strong> than AMB3R VGGT-&Omega;, improving Localization AUC from 55.9% to <strong>71.2%</strong>), <strong>2.4&nbsp;FPS</strong> at adaptive <i>K</i> (21.0&times; faster, 71.6% AUC), and <strong>55.9&nbsp;FPS</strong> at <i>K</i>=1.</p>
+    </div>
+    <div class="table-wrap" data-epanel="mem" hidden>
+      <div class="eff-mem-bars">
+        <div class="eff-bar-row">
+          <span><strong>VGGT-&Omega;</strong> (1 pass)</span>
+          <div class="eff-bar-track"><div class="eff-bar-fill" style="width:88%;background:var(--baseline);">88 GB @ 1,000 views (OOM on 80 GB GPU)</div></div>
+        </div>
+        <div class="eff-bar-row">
+          <span><strong>Dense LoopMap</strong> (K=4)</span>
+          <div class="eff-bar-track"><div class="eff-bar-fill" style="width:88%;background:#64748b;">88 GB @ 1,000 views (OOM on 80 GB GPU)</div></div>
+        </div>
+        <div class="eff-bar-row">
+          <span style="color:var(--accent);"><strong>Accelerated LoopMap</strong></span>
+          <div class="eff-bar-track"><div class="eff-bar-fill" style="width:22.1%;background:var(--accent);">22 GB (-75%)</div></div>
+        </div>
+      </div>
+      <div class="table-wrap-inline full-scroll" style="padding-top:10px;">
+        <table class="rtable rtable-full">
+          <thead>
+            <tr>
+              <th>Input Views</th>
+              <th>1-Pass VGGT-&Omega; VRAM</th>
+              <th>Dense LoopMap (1&times; A100, K=4)</th>
+              <th>Accelerated LoopMap (1&times; A100, K=4)</th>
+              <th>Wall-Clock Speedup</th>
+              <th>FLOP Reduction</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>100 views</strong></td><td>12.6 GB</td><td>27.9 s &middot; 12.6 GB</td><td class="cell-first"><strong>6.8 s &middot; 7.9 GB</strong> (fits 8 GB GPU)</td><td><strong>4.1&times;</strong></td><td><strong>2.2&times;</strong></td></tr>
+            <tr><td><strong>512 views</strong></td><td>46.0 GB</td><td>9.4 min &middot; 46.0 GB</td><td class="cell-first"><strong>41 s &middot; 12 GB</strong> (<code>low_vram</code>, -74%)</td><td><strong>14&times;</strong></td><td><strong>20&times;</strong></td></tr>
+            <tr><td><strong>1,024 views</strong></td><td>88 GB (80 GB OOM)</td><td>38 min &middot; 88 GB (OOM)</td><td class="cell-first"><strong>1.8 min &middot; 22 GB</strong> (fits 24 GB GPU)</td><td><strong>21&times;</strong></td><td><strong>30&times;</strong></td></tr>
+            <tr><td><strong>2,048 views</strong></td><td>171 GB (141 GB OOM)</td><td>2.5 h &middot; 171 GB (OOM)</td><td class="cell-first"><strong>5.2 min &middot; 42 GB</strong> (single 48 GB GPU)</td><td><strong>29&times;</strong></td><td><strong>41&times;</strong></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="subtle-note" style="margin-top:8px;">Enabled automatically out of the box (<code>LoopMapper.from_pretrained("facebook/loopmap")</code>) and in multi-GPU sequence parallelism (<code>ParallelLoopMapper(..., num_gpus=P)</code>). Peak VRAM reflects default <code>W8A16</code> trunk weights (1.81&nbsp;GB vs. 4.27&nbsp;GB FP32) and automatic host offload above 1M patches (or 250K patches in <code>accelerate="low_vram"</code>).</p>
     </div>
   </div>
 </section>
@@ -1103,6 +1262,19 @@ details.allk .allk-count {
       activateBenchTab(link.getAttribute('data-jump-btab'));
       var sec = document.getElementById('benchmarks');
       if (sec) sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  });
+
+
+  document.querySelectorAll('[data-etab]').forEach(function (tab) {
+    tab.addEventListener('click', function () {
+      var key = tab.getAttribute('data-etab');
+      document.querySelectorAll('[data-etab]').forEach(function (t) {
+        t.setAttribute('aria-selected', String(t.getAttribute('data-etab') === key));
+      });
+      document.querySelectorAll('[data-epanel]').forEach(function (p) {
+        p.hidden = p.getAttribute('data-epanel') !== key;
+      });
     });
   });
 
