@@ -13,6 +13,7 @@
 - Sky segmentation handles constant/invalid responses and local model paths.
 - Mixed-aspect CLI policy, broken symlinks, bad devices, and directory outputs
   are checked before inference.
+- The default device prefers CUDA, then MPS, then CPU.
 """
 
 import json
@@ -27,6 +28,7 @@ import pytest
 from PIL import Image
 
 from loopmap.cli import benchmark_memory, demo, export_colmap, infer
+from loopmap.cli._arguments import default_device
 from loopmap.inference import LoopMapper
 from loopmap.utils.export import point_cloud, write_ply
 from loopmap.utils.sky import (
@@ -124,6 +126,22 @@ def test_output_alias_and_stale_directory(tmp_path, monkeypatch, capsys):
         )
     assert "new or empty directory" in capsys.readouterr().err
     assert stale.read_bytes() == b"previous run"
+
+
+@pytest.mark.parametrize(
+    ("cuda", "mps", "expected"),
+    [
+        (True, True, "cuda"),
+        (False, True, "mps"),
+        (False, False, "cpu"),
+    ],
+)
+def test_default_device(monkeypatch, cuda, mps, expected):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: mps)
+    assert default_device() == expected
 
 
 def test_benchmark_arguments_before_cuda(monkeypatch, capsys):

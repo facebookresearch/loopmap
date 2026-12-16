@@ -1,0 +1,38 @@
+name: Pixi environment tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      HF_HUB_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          environments: dev
+          locked: true
+      - name: Lint and format check
+        run: pixi run -e dev lint
+      - name: Run CPU tests
+        if: runner.os != 'Windows'
+        run: pixi run -e dev test
+      # Two Gradio tests assume POSIX paths (a file name containing '?' and
+      # '<', and '/'-separated file URLs); they fail on Windows independently
+      # of pixi.
+      - name: Run CPU tests (Windows)
+        if: runner.os == 'Windows'
+        run: >-
+          pixi run -e dev test
+          --deselect tests/test_visualization_and_gradio.py::test_gradio_callbacks_run_the_loop_and_render
+          --deselect tests/test_visualization_and_gradio.py::test_gradio_viewer_html_escaping_and_encoding
+      - name: Check installed entry points
+        run: pixi run -e dev loopmap-infer --help

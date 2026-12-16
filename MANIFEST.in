@@ -1,4 +1,4 @@
-include AGENTS.md pytest.ini ruff.toml .pre-commit-config.yaml
+include AGENTS.md pytest.ini ruff.toml .pre-commit-config.yaml pixi.toml
 recursive-include assets *.png *.gif
 recursive-include demo *.py *.md
 recursive-include docs *.md

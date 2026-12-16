@@ -1,0 +1,72 @@
+[workspace]
+name = "loopmap"
+channels = ["conda-forge"]
+# pixi picks the first entry that matches the host, so the CUDA entries come
+# first: hosts with an NVIDIA driver get the CUDA build of PyTorch.
+platforms = [
+  { name = "linux-64-cuda", subdir = "linux-64", cuda = "12" },
+  { name = "linux-aarch64-cuda", subdir = "linux-aarch64", cuda = "12" },
+  { name = "win-64-cuda", subdir = "win-64", cuda = "12" },
+  "linux-64",
+  "linux-aarch64",
+  { name = "osx-arm64-macos13", subdir = "osx-arm64", macos = "13.3" },
+  "win-64",
+]
+requires-pixi = ">=0.86"
+
+[dependencies]
+python = "3.12.*"
+pytorch = ">=2.4"
+numpy = "*"
+einops = "*"
+pillow = "*"
+safetensors = "*"
+# Headless build, matching opencv-python-headless on PyPI.
+libopencv = { version = "*", build = "headless*" }
+py-opencv = "*"
+scipy = "*"
+huggingface_hub = "*"
+
+[pypi-dependencies]
+loopmap = { path = ".", editable = true }
+
+[tasks]
+infer = "loopmap-infer"
+demo = "loopmap-demo"
+export-colmap = "loopmap-export-colmap"
+
+# On a machine with an NVIDIA driver, pixi picks a `*-cuda` platform and
+# installs the CUDA build of PyTorch.
+[target.linux-64-cuda.dependencies]
+pytorch-gpu = ">=2.4"
+
+[target.linux-aarch64-cuda.dependencies]
+pytorch-gpu = ">=2.4"
+
+[target.win-64-cuda.dependencies]
+pytorch-gpu = ">=2.4"
+
+[feature.dev.dependencies]
+pytest = "*"
+pre-commit = "*"
+ruff = "==0.16.10"
+trimesh = "*"
+pycolmap = ">=4.2.1"
+python-build = "*"
+
+[feature.dev.tasks]
+test = "python -m pytest -m 'not cuda'"
+lint = { cmd = "ruff check loopmap demo scripts tests && ruff format --check loopmap demo scripts tests" }
+
+[feature.demo.dependencies]
+gradio = ">=6"
+trimesh = "*"
+onnxruntime = "*"
+
+[feature.demo.tasks]
+gradio = "python demo/demo_gradio.py"
+slam = "python demo/demo_slam.py"
+
+[environments]
+default = { features = ["demo"], solve-group = "default" }
+dev = { features = ["dev", "demo"], solve-group = "default" }
