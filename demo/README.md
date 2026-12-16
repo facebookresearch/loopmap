@@ -36,7 +36,7 @@ loopmap-infer --checkpoint loopmap.safetensors --images clip.mp4 --video-every 1
 ```
 
 - `loopmap-demo` stops after at most 8 passes by default; `loopmap-infer` uses the API's default cap of 32 unless `--steps` is set.
-- Both commands support `--long-side`, `--resize-policy {strict,stretch}`, and `--num-gpus P` (sequence-parallel CUDA inference on one host).
+- Both commands support `--long-side`, `--resize-policy {strict,stretch}`, `--accelerate {auto,balanced,sparse,low_vram,off}`, `--memory-efficient {auto,on,offload,low_vram,off}`, and `--num-gpus P` (sequence-parallel CUDA inference on one host).
 - The `python demo/demo.py` and `python scripts/infer.py` compatibility wrappers remain available from a checkout or extracted source distribution.
 
 ### NPZ and PLY output format
@@ -79,9 +79,9 @@ LoopMap performs offline reconstruction on uniformly strided keyframes and inter
 python demo/demo_slam.py --checkpoint loopmap.safetensors \
     --images frames/ --fps 20 --keyframe-hz 2 --max-keyframes 200 --output out-slam-frames/
 
-# A video (its frame rate is read from the file), in the memory-efficient schedule:
+# A video (its frame rate is read from the file), using accelerated + memory-efficient inference:
 python demo/demo_slam.py --checkpoint loopmap.safetensors \
-    --video walk.mp4 --keyframe-hz 1 --memory-efficient --output out-slam-video/
+    --video walk.mp4 --keyframe-hz 1 --accelerate auto --memory-efficient on --output out-slam-video/
 ```
 
 Pass `--num-gpus P` to run the keyframe reconstruction across `P` CUDA GPUs on one host. Outputs include the full-sequence trajectory (`trajectory.npz`, TUM-format `trajectory_tum.txt`), per-pass keyframe NPZs (`keyframes_K_stop.npz`, …), optional `keyframes.ply` / `scene.glb`, and `summary.json`.

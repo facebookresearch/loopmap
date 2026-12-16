@@ -227,20 +227,17 @@ def test_run_keyframe_slam_interpolates_every_frame() -> None:
         MemoryEfficientInference,
     )
 
-    loopmap.model.memory_efficient_inference = MemoryEfficientInference(
-        chunk_tokens=MIN_CHUNK_TOKENS
+    chunked = run_keyframe_slam(
+        loopmap,
+        images,
+        keyframes,
+        num_frames,
+        max_steps=3,
+        adaptive_stopping=NEVER_STOP,
+        memory_efficient=MemoryEfficientInference(
+            chunk_tokens=MIN_CHUNK_TOKENS
+        ),
     )
-    try:
-        chunked = run_keyframe_slam(
-            loopmap,
-            images,
-            keyframes,
-            num_frames,
-            max_steps=3,
-            adaptive_stopping=NEVER_STOP,
-        )
-    finally:
-        loopmap.model.memory_efficient_inference = None
     np.testing.assert_allclose(
         chunked.camera_to_world, result.camera_to_world, atol=1e-5
     )
@@ -266,8 +263,14 @@ def test_demo_slam_script_on_images_and_video(
         LoopMapper,
         "from_checkpoint",
         classmethod(
-            lambda cls, checkpoint, device="cpu", model_config=None: cls(
-                tiny, device="cpu"
+            lambda cls, checkpoint, device="cpu", **kwargs: cls(
+                tiny,
+                device="cpu",
+                **{
+                    k: v
+                    for k, v in kwargs.items()
+                    if k in ("accelerate", "memory_efficient")
+                },
             )
         ),
     )

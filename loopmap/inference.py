@@ -39,6 +39,15 @@ import torch
 from torch import Tensor
 
 from loopmap.models import LoopMap
+from loopmap.models.accelerated import (
+    AcceleratedInference,
+    AccelerateOptions,
+    resolve_accelerated,
+)
+from loopmap.models.accelerated.schedule import (
+    AcceleratedSession,
+    default_memory_for_accelerated,
+)
 from loopmap.models.adaptive_stopping import (
     AdaptiveStopping,
     AdaptiveStoppingConfig,
@@ -51,8 +60,19 @@ from loopmap.models.loopmap import (
     LatentReplayInputs,
     LoopMapOutput,
 )
-from loopmap.models.memory_efficient_inference import MemoryEfficientInference
-from loopmap.models.sequence_parallel_inference import SequenceParallelInference
+from loopmap.models.memory_efficient_inference import (
+    MemoryEfficientInference,
+    MemoryOptions,
+    RetainedOutputs,
+    resolve_memory_efficient,
+)
+from loopmap.models.sequence_parallel_inference import (
+    SequenceParallelInference,
+)
+from loopmap.models.weight_quantization import (
+    ensure_w8a16_trunk_weights,
+    has_w8a16_weights,
+)
 from loopmap.utils.camera import pixel_rays
 
 StoppingOptions = AdaptiveStoppingConfig | Mapping[str, Any] | Literal[False]
@@ -263,6 +283,15 @@ class LoopState:
     steps_done: int
     _owner: object = field(repr=False, compare=False)
     _settings: tuple[object, ...] = field(repr=False, compare=False)
+    _accelerated_session: AcceleratedSession = field(
+        default_factory=AcceleratedSession, repr=False, compare=False
+    )
+    _resolved_accelerated: AcceleratedInference | None = field(
+        default=None, repr=False, compare=False
+    )
+    _resolved_memory_efficient: MemoryEfficientInference | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 @dataclass
@@ -331,14 +360,78 @@ def _validate_images(images: Tensor | None) -> Tensor:
 
 class LoopMapper:
     """A loaded LoopMap model: inference (under ``torch.inference_mode``) on
-    one sequence of images at a time."""
+    one sequence of images at a time.
+
+    By default ``accelerate="auto"`` and ``memory_efficient="auto"`` enable
+    accelerated inference (fused Triton kernels + hybrid dense/sparse global
+    attention) and chunked memory with host offload above 1M patches per GPU on
+    CUDA when Triton is available (both single-GPU and multi-GPU
+    ``sequence_parallel=True``), falling back cleanly to standard PyTorch on
+    CPU.
+    """
 
     def __init__(
-        self, model: torch.nn.Module, device: str | torch.device = "cuda"
+        self,
+        model: torch.nn.Module,
+        device: str | torch.device = "cuda",
+        *,
+        accelerate: AccelerateOptions = "auto",
+        memory_efficient: MemoryOptions = "auto",
     ) -> None:
-        self.model = model.to(device).eval().requires_grad_(False)
         self.device = torch.device(device)
+        self.model = model.eval().requires_grad_(False)
+        self._accelerate_option: AccelerateOptions = accelerate
+        self._memory_option: MemoryOptions = memory_efficient
+        resolved_acc, resolved_mem = self._resolve_schedules(
+            accelerate=accelerate,
+            memory_efficient=memory_efficient,
+            sequence_parallel=False,
+        )
+        if (
+            resolved_mem is not None
+            and resolved_mem.quantize_weights
+            and self.device.type == "cuda"
+        ):
+            ensure_w8a16_trunk_weights(self.model, target_device=self.device)
+        self.model = self.model.to(self.device)
+        actual_w8 = has_w8a16_weights(self.model)
+        if (
+            resolved_mem is not None
+            and resolved_mem.quantize_weights != actual_w8
+        ):
+            resolved_mem = replace(resolved_mem, quantize_weights=actual_w8)
+        self.model.accelerated_inference = resolved_acc
+        self.model.memory_efficient_inference = resolved_mem
         self._state_owner = object()
+
+    @property
+    def accelerated_inference(self) -> AcceleratedInference | None:
+        return getattr(self.model, "accelerated_inference", None)
+
+    @property
+    def memory_efficient_inference(self) -> MemoryEfficientInference | None:
+        return getattr(self.model, "memory_efficient_inference", None)
+
+    def _resolve_schedules(
+        self,
+        *,
+        accelerate: AccelerateOptions,
+        memory_efficient: MemoryOptions,
+        sequence_parallel: bool,
+    ) -> tuple[AcceleratedInference | None, MemoryEfficientInference | None]:
+        resolved_acc = resolve_accelerated(
+            accelerate,
+            model=self.model,
+            device=self.device,
+            sequence_parallel=sequence_parallel,
+        )
+        resolved_mem = resolve_memory_efficient(
+            memory_efficient,
+            device=self.device,
+            accelerated=resolved_acc,
+            sequence_parallel=sequence_parallel,
+        )
+        return resolved_acc, resolved_mem
 
     def _state_settings(self) -> tuple[object, ...]:
         precision = (
@@ -353,7 +446,9 @@ class LoopMapper:
             id(self.model),
             self.device,
             self.model.training,
+            has_w8a16_weights(self.model),
             getattr(self.model, "memory_efficient_inference", None),
+            getattr(self.model, "accelerated_inference", None),
             precision,
         )
 
@@ -378,11 +473,15 @@ class LoopMapper:
         checkpoint: str | Path,
         *,
         device: str | torch.device = "cuda",
+        accelerate: AccelerateOptions = "auto",
+        memory_efficient: MemoryOptions = "auto",
         model_config: Mapping[str, Any] | None = None,
     ) -> LoopMapper:
         return cls(
             LoopMap.from_checkpoint(checkpoint, model_config=model_config),
             device,
+            accelerate=accelerate,
+            memory_efficient=memory_efficient,
         )
 
     @classmethod
@@ -391,6 +490,8 @@ class LoopMapper:
         pretrained_model_name_or_path: str | Path = DEFAULT_HUB_REPO_ID,
         *,
         device: str | torch.device = "cuda",
+        accelerate: AccelerateOptions = "auto",
+        memory_efficient: MemoryOptions = "auto",
         filename: str = DEFAULT_CHECKPOINT_FILENAME,
         revision: str | None = None,
         cache_dir: str | Path | None = None,
@@ -410,6 +511,8 @@ class LoopMapper:
                 model_config=model_config,
             ),
             device,
+            accelerate=accelerate,
+            memory_efficient=memory_efficient,
         )
 
     @staticmethod
@@ -453,6 +556,8 @@ class LoopMapper:
         max_steps: int | None = None,
         decode_steps: Sequence[int] | None = None,
         adaptive_stopping: StoppingOptions | None = None,
+        accelerate: AccelerateOptions | None = None,
+        memory_efficient: MemoryOptions | None = None,
         resume: LoopState | None = None,
         return_state: bool = False,
         sequence_parallel: bool = False,
@@ -466,45 +571,130 @@ class LoopMapper:
         requested pass is decoded and the stopping rule has decided (or
         ``max_steps``). Without ``decode_steps`` the loop exits at ``K_stop``.
 
-        The stopping rule is the latent-token RMSE rule. Pass an
-        ``AdaptiveStoppingConfig`` or a mapping of its fields to customize it;
-        an explicit ``max_steps`` overrides the config's bound (default 32).
-        Use ``adaptive_stopping=False`` for exactly ``max_steps`` passes.
-
-        Distributed execution: pass ``sequence_parallel=True`` inside an
-        initialized ``torch.distributed`` process group (e.g. ``torchrun``) to
-        split views across ranks with ``MemoryEfficientInference``. For single-
-        process multi-GPU use, see :class:`loopmap.ParallelLoopMapper`.
-
-        Continuing: with ``return_state=True`` the result carries a
-        ``LoopState``; ``loop(resume=state, max_steps=M)`` runs passes
-        ``state.steps_done + 1 .. M`` from it without encoding the images again,
-        with the same stopping rule, and gives exactly the passes, signals and
-        ``K_stop`` of one loop to ``M``. A resumed call always runs to ``M`` and
-        decodes pass ``M`` (``latest``), ``K_stop`` if the rule fires in it, and
-        ``decode_steps`` beyond ``state.steps_done``; ``K_stop`` found by an
-        earlier call is not decoded again. The state is updated in place.
+        ``adaptive_stopping`` configures the latent-token RMSE stopping rule
+        (:class:`AdaptiveStoppingConfig`, a mapping, or ``False`` for a fixed
+        budget of ``max_steps`` passes). Pass ``return_state=True`` to retain a
+        :class:`LoopState` for :meth:`continue_loop` (or ``resume=...``),
+        ``sequence_parallel=True`` inside a ``torchrun`` process group to shard
+        views across ranks, or ``accelerate`` / ``memory_efficient`` to
+        override this mapper's schedule for a single call.
         """
-        if resume is not None or return_state:
-            if sequence_parallel:
-                raise ValueError(
-                    "sequence_parallel=True on LoopMapper.loop does not "
-                    "support return_state/resume; set "
-                    "model.sequence_parallel_inference explicitly on local "
-                    "shards instead."
-                )
-            return self._resumable_loop(
-                images,
-                max_steps=max_steps,
-                decode_steps=decode_steps,
-                adaptive_stopping=adaptive_stopping,
-                resume=resume,
-            )
-        config = _stopping_config(adaptive_stopping, max_steps)
-        validated = _validate_images(images)
         previous_sp = self.model.sequence_parallel_inference
         previous_me = self.model.memory_efficient_inference
+        previous_acc = getattr(self.model, "accelerated_inference", None)
+        model_is_w8 = has_w8a16_weights(self.model)
+
+        if sequence_parallel and (
+            memory_efficient is False or memory_efficient == "off"
+        ):
+            raise ValueError(
+                "sequence_parallel=True requires memory_efficient to be "
+                "enabled."
+            )
+        explicit_qw: bool | None = None
+        if isinstance(memory_efficient, MemoryEfficientInference):
+            explicit_qw = memory_efficient.quantize_weights
+        elif (
+            isinstance(memory_efficient, Mapping)
+            and "quantize_weights" in memory_efficient
+        ):
+            qw_val = memory_efficient["quantize_weights"]
+            if not isinstance(qw_val, bool):
+                raise ValueError(
+                    "memory_efficient.quantize_weights must be a bool, "
+                    f"got {qw_val!r}."
+                )
+            explicit_qw = qw_val
+
+        if explicit_qw is False and model_is_w8:
+            raise ValueError(
+                "Trunk weights were quantized to INT8 (W8A16) when this "
+                "LoopMapper was initialized; construct a new LoopMapper with "
+                "memory_efficient={'quantize_weights': False} or "
+                "memory_efficient='off' for unquantized FP32 weights."
+            )
+        if (
+            isinstance(memory_efficient, Mapping)
+            and explicit_qw is True
+            and not model_is_w8
+            and self.device.type == "cuda"
+        ):
+            raise ValueError(
+                "Cannot quantize trunk weights to W8A16 in a per-call "
+                "override; construct LoopMapper with memory_efficient='auto' "
+                "to enable W8A16 at initialization."
+            )
+
         try:
+            if (
+                resume is not None
+                and accelerate is None
+                and memory_efficient is None
+                and not sequence_parallel
+            ):
+                active_acc = resume._resolved_accelerated
+                active_mem = resume._resolved_memory_efficient
+            elif accelerate is None and memory_efficient is None:
+                active_acc = previous_acc
+                active_mem = previous_me
+                if sequence_parallel and active_mem is None:
+                    if (
+                        self._memory_option is False
+                        or self._memory_option == "off"
+                    ):
+                        raise ValueError(
+                            "sequence_parallel=True requires memory_efficient "
+                            "to be enabled."
+                        )
+                    active_mem = (
+                        default_memory_for_accelerated(active_acc)
+                        if active_acc is not None
+                        else MemoryEfficientInference.from_preset("on")
+                    )
+            else:
+                eff_acc_opt = (
+                    self._accelerate_option
+                    if accelerate is None
+                    else accelerate
+                )
+                eff_mem_opt = (
+                    self._memory_option
+                    if memory_efficient is None
+                    else memory_efficient
+                )
+                active_acc, active_mem = self._resolve_schedules(
+                    accelerate=eff_acc_opt,
+                    memory_efficient=eff_mem_opt,
+                    sequence_parallel=sequence_parallel,
+                )
+
+            if (
+                active_mem is not None
+                and active_mem.quantize_weights != model_is_w8
+            ):
+                active_mem = replace(active_mem, quantize_weights=model_is_w8)
+
+            self.model.accelerated_inference = active_acc
+            self.model.memory_efficient_inference = active_mem
+
+            if resume is not None or return_state:
+                if sequence_parallel:
+                    raise ValueError(
+                        "sequence_parallel=True on LoopMapper.loop does not "
+                        "support return_state/resume; set "
+                        "model.sequence_parallel_inference explicitly on local "
+                        "shards instead."
+                    )
+                return self._resumable_loop(
+                    images,
+                    max_steps=max_steps,
+                    decode_steps=decode_steps,
+                    adaptive_stopping=adaptive_stopping,
+                    resume=resume,
+                )
+
+            config = _stopping_config(adaptive_stopping, max_steps)
+            validated = _validate_images(images)
             if sequence_parallel:
                 import torch.distributed as dist
 
@@ -518,10 +708,28 @@ class LoopMapper:
                     sp = SequenceParallelInference.from_process_group(
                         validated.shape[0]
                     )
+                    local_sched = (
+                        self.model.accelerated_inference,
+                        self.model.memory_efficient_inference,
+                    )
+                    gathered_sched: list[Any] = [None] * world_size
+                    dist.all_gather_object(
+                        gathered_sched, local_sched, group=sp.group
+                    )
+                    if any(s != gathered_sched[0] for s in gathered_sched):
+                        raise RuntimeError(
+                            "sequence_parallel=True requires all ranks to "
+                            "agree on accelerated_inference and "
+                            "memory_efficient_inference."
+                        )
                     validated = validated[sp.local_slice]
                     if self.model.memory_efficient_inference is None:
                         self.model.memory_efficient_inference = (
-                            MemoryEfficientInference()
+                            default_memory_for_accelerated(
+                                self.model.accelerated_inference
+                            )
+                            if self.model.accelerated_inference is not None
+                            else MemoryEfficientInference()
                         )
                     self.model.sequence_parallel_inference = sp
             output = self.model(
@@ -529,10 +737,11 @@ class LoopMapper:
                 config,
                 decode_steps or (),
             )
+            return self._build_loop_result(output, config, decode_steps or ())
         finally:
             self.model.sequence_parallel_inference = previous_sp
             self.model.memory_efficient_inference = previous_me
-        return self._build_loop_result(output, config, decode_steps or ())
+            self.model.accelerated_inference = previous_acc
 
     def _resumable_loop(
         self,
@@ -577,7 +786,9 @@ class LoopMapper:
         decode = validated_decode_steps(
             decode_steps or (), max_steps, first_step=first_step
         )
+        decode_set = set(decode)
 
+        model_session = getattr(self.model, "_accelerated_session", None)
         if resume is None:
             batch = images.to(self.device, non_blocking=True).unsqueeze(0)
             state = LoopState(
@@ -588,54 +799,88 @@ class LoopMapper:
                 0,
                 self._state_owner,
                 settings,
+                AcceleratedSession(),
+                getattr(self.model, "accelerated_inference", None),
+                getattr(self.model, "memory_efficient_inference", None),
             )
         else:
             state = resume
             stopping = state.stopping
-            # A longer loop: the rule's bound moves (a sample that has not
-            # stopped takes the new last pass).
             stopping.config = config
             stopping.stop_steps = torch.where(
                 stopping.stopped,
                 stopping.stop_steps,
                 torch.full_like(stopping.stop_steps, max_steps),
             )
+
+        drop_undecoded = (
+            getattr(self.model, "accelerated_inference", None) is not None
+            or getattr(self.model, "memory_efficient_inference", None)
+            is not None
+        )
         reconstructions: dict[int, Reconstruction] = {}
-        for step in range(first_step, max_steps + 1):
-            outputs, patch_token_start, state.latent_state = (
-                self.model.refine_latent_once(
-                    state.images, state.replay_inputs, state.latent_state
+        if model_session is not None:
+            self.model._accelerated_session = state._accelerated_session
+        try:
+            for step in range(first_step, max_steps + 1):
+                last_of_resumed = resume is not None and step == max_steps
+                can_be_endpoint = state.stopping.can_be_endpoint(
+                    step, max_steps
                 )
-            )
-            state.steps_done = step
-            is_endpoint = state.stopping.update(
-                state.latent_state,
-                patch_token_start,
-                step,
-                sequence_parallel=self.model.sequence_parallel_inference,
-            )
-            last_of_resumed = resume is not None and step == max_steps
-            if is_endpoint or step in decode or last_of_resumed:
-                pose, depth = self.model.decode_refinement(
-                    state.images, outputs, patch_token_start
+                retained: RetainedOutputs = (
+                    "dense"
+                    if (
+                        not drop_undecoded
+                        or can_be_endpoint
+                        or step in decode_set
+                        or last_of_resumed
+                    )
+                    else "none"
                 )
-                camera_to_world, intrinsics, points = decode_cameras_and_points(
-                    pose, depth
+                outputs, patch_token_start, state.latent_state = (
+                    self.model.refine_latent_once(
+                        state.images,
+                        state.replay_inputs,
+                        state.latent_state,
+                        retained_outputs=retained,
+                    )
                 )
-                reconstructions[step] = Reconstruction(
-                    camera_to_world[0],
-                    intrinsics[0],
-                    depth[0].float(),
-                    points[0],
+                state.steps_done = step
+                is_endpoint = state.stopping.update(
+                    state.latent_state,
+                    patch_token_start,
                     step,
+                    sequence_parallel=self.model.sequence_parallel_inference,
+                    accelerated=getattr(
+                        self.model, "accelerated_inference", None
+                    )
+                    is not None,
                 )
-            del outputs
-            if (
-                resume is None
-                and state.stopping.all_stopped
-                and (not decode or step >= decode[-1])
-            ):
-                break
+                if is_endpoint or step in decode_set or last_of_resumed:
+                    pose, depth = self.model.decode_refinement(
+                        state.images, outputs, patch_token_start
+                    )
+                    camera_to_world, intrinsics, points = (
+                        decode_cameras_and_points(pose, depth)
+                    )
+                    reconstructions[step] = Reconstruction(
+                        camera_to_world[0],
+                        intrinsics[0],
+                        depth[0].float(),
+                        points[0],
+                        step,
+                    )
+                del outputs
+                if (
+                    resume is None
+                    and state.stopping.all_stopped
+                    and (not decode or step >= decode[-1])
+                ):
+                    break
+        finally:
+            if model_session is not None:
+                self.model._accelerated_session = model_session
+
         return LoopResult(
             reconstructions,
             int(state.stopping.stop_steps[0]),

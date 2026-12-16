@@ -62,6 +62,25 @@ with ParallelLoopMapper.from_checkpoint("loopmap.safetensors", num_gpus=4) as sp
 
 `ParallelLoopMapper` enables `MemoryEfficientInference` automatically and exposes the same `.loop()` interface as `LoopMapper` (including `run_keyframe_slam`). If a call passes fewer views than `num_gpus`, it runs directly on `cuda:0`. Use `with` or call `.close()` to release worker GPUs. When launching via `torchrun` or a caller-managed `torch.distributed` process group, call `mapper.loop(images, sequence_parallel=True)` directly.
 
-## Devices, precision, and memory
+## Acceleration, memory schedules, and devices
 
-Select `device="cpu"` for small runs without CUDA. On CUDA, the image encoder and aggregator run under BF16 autocast while token fusion, the prediction heads, and physical decoding run in FP32 with autocast disabled; keep model parameters in their default FP32 precision. Storing a checkpoint in a smaller floating format does not change the runtime parameter dtype by itself. The Python API does not change process-global TF32 flags (which only affect the FP32 head and fusion ops, not the BF16 transformers); set them explicitly if comparing with the `--tf32` benchmark recipe. A resumed state requires the same settings as its first call. `MemoryEfficientInference` trades throughput and optional host memory for a lower peak VRAM requirement, not constant memory. More frames and more retained decoded passes still require additional memory.
+`LoopMapper` configures compute acceleration (`accelerate`) and activation chunking/offload (`memory_efficient`) with a consistent preset-or-dataclass interface (both defaulting to `"auto"`), either at construction or per `.loop(...)` call:
+
+```python
+from loopmap import AcceleratedInference, LoopMapper, MemoryEfficientInference
+
+mapper = LoopMapper.from_pretrained(
+    "facebook/loopmap",
+    device="cuda",
+    accelerate="auto",        # "auto" | "balanced" | "sparse" | "low_vram" | "off" | bool | dict | AcceleratedInference
+    memory_efficient="auto",  # "auto" | "on" | "offload" | "low_vram" | "off" | bool | dict | MemoryEfficientInference
+)
+
+# Per-call schedule overrides on the same loaded model:
+fast_result = mapper.loop(sequence.images).primary
+dense_result = mapper.loop(sequence.images, accelerate="off", memory_efficient="on").primary
+```
+
+- **`accelerate` presets:** `"balanced"` (default under `"auto"` on SM80+ CUDA with Triton, both single-GPU and multi-GPU sequence-parallel) runs fused Triton LayerNorm/RoPE/MLP kernels with exact dense global attention up to `53,248` tokens and ASAP3R-style ([ASAP3R](https://asap3r.github.io/)) clustered importance-sampled global attention (`max(1% of tokens, 2,560)` keys per cluster, capped at all patch keys, with Horvitz-Thompson tail correction and cross-pass centroid warm-starting) above that threshold. `"sparse"` samples `1%` of total tokens from patch keys (capped at all patch keys) at all sequence lengths. `"low_vram"` lowers the dense threshold to `32,768` tokens (`1,536` key floor), disables duplicate BF16 weight caching by default, and pairs under `memory_efficient="auto"` with `chunk_tokens=16,384` and host offload above `250,000` patches. `"off"` disables kernel/sparse acceleration.
+- **`memory_efficient` presets:** `"auto"` on CUDA uses `65,536`-token chunks, host offload above `1,000,000` patches per GPU (`16,384` / `250,000` when paired with `accelerate="low_vram"`), and per-channel INT8 trunk weight quantization (`quantize_weights=True`, cutting GPU model weights from 4.27 GiB to 1.81 GiB in-place at `LoopMapper` construction while keeping `token_fusion` and prediction heads in FP32; on CPU sequence-parallel runs `"auto"` resolves to `"on"`, and on single-process CPU/MPS to `"off"`); `"on"` chunks frames (`65,536` tokens) without host offload; `"offload"` chunks frames and offloads cached states to host RAM at all lengths; `"low_vram"` uses `16,384`-token chunks and offloads above `250,000` patches; `"off"` runs unchunked without host offload (and keeps full FP32 weights when set at `LoopMapper` construction). Because W8A16 replaces trunk `nn.Linear` weights in-place on the wrapped `model` at construction time, pass `memory_efficient={"quantize_weights": False}` (or CLI `--no-quantize-weights`) when constructing `LoopMapper` if you need unquantized FP32 weights or plan to reuse `model` for training.
+- **Devices and precision:** Select `device="cpu"` for small runs without CUDA (`"auto"` falls back to standard PyTorch automatically). On CUDA, the image encoder and aggregator run under BF16 autocast while token fusion, the prediction heads, and physical decoding run in FP32 with autocast disabled; keep model parameters in their default FP32 precision. Storing a checkpoint in a smaller floating format does not change the runtime parameter dtype by itself. The Python API does not change process-global TF32 flags (which only affect the FP32 head and fusion ops, not the BF16 transformers); set them explicitly if comparing with the `--tf32` benchmark recipe. A resumed state requires the same settings as its first call.

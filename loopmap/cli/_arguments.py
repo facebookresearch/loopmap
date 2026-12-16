@@ -10,8 +10,44 @@ import argparse
 import math
 from pathlib import Path
 
+from loopmap.models.accelerated import ACCELERATE_PRESETS
+from loopmap.models.memory_efficient_inference import MEMORY_EFFICIENT_PRESETS
+
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 RESIZE_POLICIES = ("strict", "stretch")
+
+
+def add_schedule_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add unified ``--accelerate`` and ``--memory-efficient`` CLI flags."""
+    parser.add_argument(
+        "--accelerate",
+        choices=ACCELERATE_PRESETS,
+        default="auto",
+        help="inference acceleration preset (default: auto)",
+    )
+    parser.add_argument(
+        "--memory-efficient",
+        choices=MEMORY_EFFICIENT_PRESETS,
+        default="auto",
+        help="chunked / host-offload memory schedule (default: auto)",
+    )
+    parser.add_argument(
+        "--no-quantize-weights",
+        action="store_true",
+        help="keep full FP32/BF16 trunk weights instead of default W8A16 INT8",
+    )
+
+
+def resolve_cli_memory_option(
+    args: argparse.Namespace,
+) -> str | dict[str, object]:
+    """Build the ``memory_efficient`` option from parsed CLI arguments."""
+    mem = getattr(args, "memory_efficient", "auto")
+    if not getattr(args, "no_quantize_weights", False) or mem == "off":
+        return mem
+    if mem == "auto":
+        return {"quantize_weights": False}
+    return {"preset": mem, "quantize_weights": False}
 
 
 def validate_device(device: str) -> str:

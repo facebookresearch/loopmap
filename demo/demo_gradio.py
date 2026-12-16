@@ -67,9 +67,10 @@ from urllib.parse import quote
 import numpy as np
 import torch
 
+from loopmap.cli._arguments import add_schedule_arguments
 from loopmap.inference import LoopMapper, inference_size_hw, load_images
+from loopmap.models.accelerated import ACCELERATE_PRESETS
 from loopmap.models.adaptive_stopping import LATENT_TOKEN_RMSE_DEFAULT_CUTOFF
-from loopmap.models.memory_efficient_inference import MemoryEfficientInference
 from loopmap.slam import (
     DEFAULT_TOKEN_BUDGET,
     add_trajectory,
@@ -442,7 +443,10 @@ def get_model() -> LoopMapper:
         if MODEL is None:
             print(f"Loading {ARGS.checkpoint} on {ARGS.device} ...")
             MODEL = LoopMapper.from_checkpoint(
-                ARGS.checkpoint, device=ARGS.device
+                ARGS.checkpoint,
+                device=ARGS.device,
+                accelerate=getattr(ARGS, "accelerate", "auto"),
+                memory_efficient=getattr(ARGS, "memory_efficient", "auto"),
             )
         return MODEL
 
@@ -1015,6 +1019,8 @@ def reconstruct(
     filter_edges: bool,
     decode_all: bool = False,
     stretch_mixed_aspect: bool = False,
+    accelerate: str | None = None,
+    memory_efficient: str | bool | None = None,
 ):
     """Run the loop on the run folder's images, save every decoded pass, and
     render K_stop."""
@@ -1040,17 +1046,24 @@ def reconstruct(
         "cutoff": float(cutoff),
         "patience": int(patience),
     }
-    model = get_model()
+    acc_opt = accelerate or getattr(ARGS, "accelerate", "auto")
+    mem_opt = (
+        getattr(ARGS, "memory_efficient", "auto")
+        if memory_efficient is None
+        else memory_efficient
+    )
     started = time.perf_counter()
     try:
+        model = get_model()
         with MODEL_LOCK:
-            model.model.memory_efficient_inference = None
             with torch.inference_mode():
                 result = model.loop(
                     images,
                     max_steps=max_steps,
                     decode_steps=decode_steps,
                     adaptive_stopping=rule,
+                    accelerate=acc_opt,
+                    memory_efficient=mem_opt,
                     return_state=True,
                 )
             if torch.cuda.is_available():
@@ -1062,7 +1075,7 @@ def reconstruct(
         raise gr.Error(
             "GPU out of memory. Try fewer images or fewer passes."
         ) from error
-    except (ValueError, OSError) as error:
+    except (ValueError, RuntimeError, OSError) as error:
         text = _strip_paths(str(error), ARGS.workdir, run, paths=paths)
         raise gr.Error(f"Reconstruction failed: {text}") from error
     elapsed = time.perf_counter() - started
@@ -1106,6 +1119,8 @@ def reconstruct(
             "executed_steps": result.executed_steps,
             "decoded_steps": sorted(result.reconstructions),
             "stopping_rule": rule,
+            "accelerate": acc_opt,
+            "memory_efficient": mem_opt,
             "signals": result.signals,
             "seconds": elapsed,
         }
@@ -1192,6 +1207,7 @@ def reconstruct_slam(
     filter_edges: bool,
     decode_all: bool = False,
     stretch_mixed_aspect: bool = False,
+    accelerate: str | None = None,
 ):
     """SLAM mode: keyframes at a uniform stride from the budget and the
     frequencies, LoopMap on them, every other frame's camera interpolated.
@@ -1309,30 +1325,32 @@ def reconstruct_slam(
         "cutoff": float(cutoff),
         "patience": int(patience),
     }
-    model = get_model()
+    acc_opt = accelerate or getattr(ARGS, "accelerate", "auto")
+    cli_mem = getattr(ARGS, "memory_efficient", "auto")
+    if memory_efficient:
+        mem_opt = "offload" if cli_mem == "offload" else "low_vram"
+    else:
+        mem_opt = cli_mem
     started = time.perf_counter()
     try:
+        model = get_model()
         with MODEL_LOCK:
-            model.model.memory_efficient_inference = (
-                MemoryEfficientInference() if memory_efficient else None
-            )
-            try:
-                with torch.inference_mode():
-                    result = run_keyframe_slam(
-                        model,
-                        keyframe_images,
-                        keyframes,
-                        num_frames,
-                        max_steps=max_steps,
-                        decode_steps=decode_steps,
-                        adaptive_stopping=rule,
-                        timestamps=timestamps,
-                        return_state=True,
-                    )
-                if torch.cuda.is_available():
-                    torch.cuda.synchronize()
-            finally:
-                model.model.memory_efficient_inference = None
+            with torch.inference_mode():
+                result = run_keyframe_slam(
+                    model,
+                    keyframe_images,
+                    keyframes,
+                    num_frames,
+                    max_steps=max_steps,
+                    decode_steps=decode_steps,
+                    adaptive_stopping=rule,
+                    accelerate=acc_opt,
+                    memory_efficient=mem_opt,
+                    timestamps=timestamps,
+                    return_state=True,
+                )
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
     except torch.cuda.OutOfMemoryError as error:
         gc.collect()
         if torch.cuda.is_available():
@@ -1341,7 +1359,7 @@ def reconstruct_slam(
             "GPU out of memory. Try fewer keyframes, a smaller token budget, "
             "or enable memory-efficient inference."
         ) from error
-    except (ValueError, OSError) as error:
+    except (ValueError, RuntimeError, OSError) as error:
         text = _strip_paths(str(error), ARGS.workdir, run, paths=keyframe_paths)
         raise gr.Error(f"SLAM reconstruction failed: {text}") from error
     elapsed = time.perf_counter() - started
@@ -1402,7 +1420,8 @@ def reconstruct_slam(
             "executed_steps": loop.executed_steps,
             "decoded_steps": sorted(loop.reconstructions),
             "signals": loop.signals,
-            "memory_efficient": bool(memory_efficient),
+            "accelerate": acc_opt,
+            "memory_efficient": mem_opt,
             "seconds": elapsed,
         }
         _write_summary(result_dir / "summary.json", summary)
@@ -1514,6 +1533,15 @@ def continue_loop(
         with np.load(result / "trajectory.npz") as arrays:
             trajectory = {key: arrays[key] for key in arrays.files}
 
+    # Runs saved before accelerated inference existed lack "accelerate" in
+    # summary.json; default those legacy runs to "off" so recomputation uses
+    # the unaccelerated schedule (up to the loaded mapper's weight format).
+    acc_opt = summary.get("accelerate", "off")
+    raw_mem = summary.get("memory_efficient", "off")
+    mem_opt = (
+        ("on" if raw_mem else "off") if isinstance(raw_mem, bool) else raw_mem
+    )
+
     def refine(
         images, *, max_steps, decode_steps, adaptive_stopping=None, resume=None
     ):
@@ -1527,6 +1555,8 @@ def continue_loop(
                 max_steps=max_steps,
                 decode_steps=decode_steps,
                 adaptive_stopping=adaptive_stopping,
+                accelerate=acc_opt,
+                memory_efficient=mem_opt,
                 resume=resume,
                 return_state=True,
             )
@@ -1536,59 +1566,49 @@ def continue_loop(
             max_steps=max_steps,
             decode_steps=decode_steps,
             adaptive_stopping=adaptive_stopping,
+            accelerate=acc_opt,
+            memory_efficient=mem_opt,
             return_state=True,
         )
 
-    model = get_model()
     started = time.perf_counter()
     initial_stop = None
     initial_slam = None
     try:
+        model = get_model()
         with MODEL_LOCK:
-            model.model.memory_efficient_inference = (
-                MemoryEfficientInference()
-                if summary.get("memory_efficient")
-                else None
-            )
-            try:
-                with torch.inference_mode():
-                    with STATES_LOCK:
-                        state = STATES.get(str(result)) or STATES.get(
-                            result_dir
-                        )
-                    if state is None or state.steps_done != done:
-                        # Recompute an evicted state, including the saved SLAM
-                        # timeline.
-                        initial = refine(
-                            torch.from_numpy(template["images"]),
-                            max_steps=done,
-                            decode_steps=[done],
-                            adaptive_stopping=summary["stopping_rule"],
-                        )
-                        initial_loop = initial.loop if slam else initial
-                        state = initial_loop.state
-                        if initial_loop.stopped:
-                            initial_stop = initial_loop.primary
-                            if slam:
-                                initial_slam = (
-                                    initial.camera_to_world,
-                                    initial.intrinsics,
-                                    initial.trajectory_step,
-                                )
-                        del initial, initial_loop
-                    continued = refine(
-                        None,
-                        resume=state,
-                        max_steps=total,
-                        decode_steps=list(range(done + 1, total + 1))
-                        if decode_all
-                        else None,
+            with torch.inference_mode():
+                with STATES_LOCK:
+                    state = STATES.get(str(result)) or STATES.get(result_dir)
+                if state is None or state.steps_done != done:
+                    initial = refine(
+                        torch.from_numpy(template["images"]),
+                        max_steps=done,
+                        decode_steps=[done],
+                        adaptive_stopping=summary["stopping_rule"],
                     )
-                    loop = continued.loop if slam else continued
-                if torch.cuda.is_available():
-                    torch.cuda.synchronize()
-            finally:
-                model.model.memory_efficient_inference = None
+                    initial_loop = initial.loop if slam else initial
+                    state = initial_loop.state
+                    if initial_loop.stopped:
+                        initial_stop = initial_loop.primary
+                        if slam:
+                            initial_slam = (
+                                initial.camera_to_world,
+                                initial.intrinsics,
+                                initial.trajectory_step,
+                            )
+                    del initial, initial_loop
+                continued = refine(
+                    None,
+                    resume=state,
+                    max_steps=total,
+                    decode_steps=list(range(done + 1, total + 1))
+                    if decode_all
+                    else None,
+                )
+                loop = continued.loop if slam else continued
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
     except torch.cuda.OutOfMemoryError as error:
         gc.collect()
         if torch.cuda.is_available():
@@ -1596,7 +1616,7 @@ def continue_loop(
         raise gr.Error(
             "GPU out of memory while continuing the loop."
         ) from error
-    except (ValueError, OSError) as error:
+    except (ValueError, RuntimeError, OSError) as error:
         text = _strip_paths(str(error), ARGS.workdir, result)
         raise gr.Error(f"Could not continue the loop: {text}") from error
     elapsed = time.perf_counter() - started
@@ -1726,6 +1746,7 @@ def run_mode(
     cutoff: float = LATENT_TOKEN_RMSE_DEFAULT_CUTOFF,
     patience: int = 1,
     stretch_mixed_aspect: bool = False,
+    accelerate: str | None = None,
 ):
     """The Reconstruct button: the chosen mode's outputs plus the result folder
     the viewer controls read from, the trajectory (SLAM mode only) and the
@@ -1751,6 +1772,7 @@ def run_mode(
             filter_edges,
             decode_all,
             stretch_mixed_aspect=stretch_mixed_aspect,
+            accelerate=accelerate,
         )
     outputs = reconstruct(
         run_dir,
@@ -1765,6 +1787,7 @@ def run_mode(
         filter_edges,
         decode_all,
         stretch_mixed_aspect=stretch_mixed_aspect,
+        accelerate=accelerate,
     )
     gallery, _ = inputs_preview(run_dir, mode)
     return (*outputs, run_dir, None, gallery)
@@ -1848,6 +1871,31 @@ def build_app():
                                 "view."
                             ),
                         )
+                        is_cpu = (
+                            ARGS is not None
+                            and torch.device(
+                                getattr(ARGS, "device", "cpu")
+                            ).type
+                            != "cuda"
+                        )
+                        acc_choices = (
+                            ["auto", "off"]
+                            if is_cpu
+                            else list(ACCELERATE_PRESETS)
+                        )
+                        default_acc = (
+                            getattr(ARGS, "accelerate", "auto")
+                            if ARGS is not None
+                            else "auto"
+                        )
+                        if default_acc not in acc_choices:
+                            default_acc = "auto"
+                        accelerate = gr.Dropdown(
+                            choices=acc_choices,
+                            value=default_acc,
+                            label="Acceleration",
+                            info="Single-GPU acceleration preset.",
+                        )
                     with gr.Accordion("Video sampling", open=False) as sampling:
                         video_fps = gr.Slider(
                             0.5,
@@ -1895,8 +1943,8 @@ def build_app():
                             )
                             memory_efficient = gr.Checkbox(
                                 value=False,
-                                label="Memory-efficient inference",
-                                info="For long keyframe sets.",
+                                label="Low-VRAM host offload",
+                                info="Smaller chunks & offload >250K patches.",
                             )
                     run_button = gr.Button(
                         "Reconstruct",
@@ -1992,6 +2040,7 @@ def build_app():
             filter_edges_in: bool,
             decode_all_in: bool,
             stretch_in: bool,
+            accelerate_in: str,
         ):
             (
                 viewer_out,
@@ -2021,6 +2070,7 @@ def build_app():
                 filter_edges_in,
                 decode_all_in,
                 stretch_mixed_aspect=stretch_in,
+                accelerate=accelerate_in,
             )
             return (
                 viewer_out,
@@ -2162,6 +2212,7 @@ def build_app():
                 filter_edges,
                 decode_all,
                 stretch_mixed_aspect,
+                accelerate,
             ],
             [
                 viewer,
@@ -2273,6 +2324,7 @@ def main() -> None:
     parser.add_argument(
         "--preload", action="store_true", help="load the model before serving"
     )
+    add_schedule_arguments(parser)
     ARGS = parser.parse_args()
     if ARGS.long_side <= 0 or ARGS.long_side % 16 != 0:
         parser.error("--long-side must be a positive multiple of 16.")
@@ -2282,7 +2334,10 @@ def main() -> None:
         parser.error("--keep-states must be non-negative.")
     Path(ARGS.workdir).mkdir(parents=True, exist_ok=True)
     if ARGS.preload:
-        get_model()
+        try:
+            get_model()
+        except (OSError, RuntimeError, ValueError) as error:
+            parser.error(str(error))
     brand_red = gr.themes.colors.Color(
         name="loopmap-red",
         c50="#fff3f4",

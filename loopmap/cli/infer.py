@@ -22,10 +22,12 @@ import torch
 
 from loopmap.cli._arguments import (
     RESIZE_POLICIES,
+    add_schedule_arguments,
     image_paths,
     output_file,
     patch_multiple,
     positive_int,
+    resolve_cli_memory_option,
     validate_device,
     validate_num_gpus,
 )
@@ -115,6 +117,7 @@ def main() -> None:
         default=1,
         help="sequence-parallel CUDA GPUs on this host (default: 1)",
     )
+    add_schedule_arguments(parser)
     args = parser.parse_args()
 
     source = args.images
@@ -161,26 +164,33 @@ def main() -> None:
     except (OSError, ValueError) as error:
         parser.error(str(error))
 
+    mem_opt = resolve_cli_memory_option(args)
     with ExitStack() as stack:
         try:
             if args.num_gpus > 1:
                 model = stack.enter_context(
                     ParallelLoopMapper.from_checkpoint(
-                        args.checkpoint, num_gpus=args.num_gpus
+                        args.checkpoint,
+                        num_gpus=args.num_gpus,
+                        accelerate=args.accelerate,
+                        memory_efficient=mem_opt,
                     )
                 )
             else:
                 model = LoopMapper.from_checkpoint(
-                    args.checkpoint, device=args.device
+                    args.checkpoint,
+                    device=args.device,
+                    accelerate=args.accelerate,
+                    memory_efficient=mem_opt,
                 )
+            if args.steps is None:
+                result = model.loop(images).primary
+            else:
+                result = model.loop(
+                    images, max_steps=args.steps, adaptive_stopping=False
+                ).primary
         except (OSError, RuntimeError, ValueError) as error:
             parser.error(str(error))
-        if args.steps is None:
-            result = model.loop(images).primary
-        else:
-            result = model.loop(
-                images, max_steps=args.steps, adaptive_stopping=False
-            ).primary
         arrays = result.to_numpy()
     image_array = images.numpy()
     if args.ply:

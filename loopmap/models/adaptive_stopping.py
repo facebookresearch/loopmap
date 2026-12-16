@@ -155,6 +155,7 @@ def latent_token_rmse_terms(
     *,
     compute_device: torch.device | None = None,
     sequence_parallel: SequenceParallelInference | None = None,
+    accelerated: bool = False,
 ) -> tuple[Tensor, Tensor]:
     """The rule's camera and patch terms of one transition, `(B,)` FP32 each.
 
@@ -188,6 +189,21 @@ def latent_token_rmse_terms(
         )
 
     device = current_latent.device if compute_device is None else compute_device
+    if accelerated and device.type == "cuda":
+        from .accelerated.config import triton_is_available
+
+        if triton_is_available():
+            from .accelerated.fused_ops import compute_latent_token_rmse_fast
+
+            fast_terms = compute_latent_token_rmse_fast(
+                previous_latent,
+                current_latent,
+                patch_token_start,
+                device,
+                sequence_parallel=sequence_parallel,
+            )
+            if fast_terms is not None:
+                return fast_terms
     camera_token_rmse = []
     patch_token_rmse = []
     for frames in latent_frame_chunks(previous_latent.shape):
@@ -199,12 +215,14 @@ def latent_token_rmse_terms(
         camera_token_rmse.append(token_rmse[:, :, 0])
         patch_token_rmse.append(token_rmse[:, :, patch_token_start:].flatten(1))
     camera_rmses = torch.cat(camera_token_rmse, dim=1)
-    patch_rmses = torch.cat(patch_token_rmse, dim=1)
+    patch_rmses = (
+        torch.cat(patch_token_rmse, dim=1)
+        .unflatten(1, (previous_latent.shape[1], -1))
+        .mean(dim=2)
+    )
     if sequence_parallel is not None:
         camera_rmses = sequence_parallel.gather_views(camera_rmses)
-        patch_rmses = sequence_parallel.gather_views(
-            patch_rmses.unflatten(1, (previous_latent.shape[1], -1))
-        ).flatten(1)
+        patch_rmses = sequence_parallel.gather_views(patch_rmses)
     camera_term = camera_rmses.mean(dim=1)
     patch_term = patch_rmses.mean(dim=1)
     return camera_term, patch_term
@@ -217,6 +235,7 @@ def latent_stopping_signal(
     *,
     compute_device: torch.device | None = None,
     sequence_parallel: SequenceParallelInference | None = None,
+    accelerated: bool = False,
 ) -> Tensor:
     """The rule's `(B,)` FP32 signal for the transition from `previous_latent`
     to `current_latent`: camera + patch term.
@@ -231,6 +250,7 @@ def latent_stopping_signal(
         patch_token_start,
         compute_device=compute_device,
         sequence_parallel=sequence_parallel,
+        accelerated=accelerated,
     )
     return camera_term + patch_term
 
@@ -279,6 +299,7 @@ class AdaptiveStopping:
         step: int,
         *,
         sequence_parallel: SequenceParallelInference | None = None,
+        accelerated: bool = False,
     ) -> bool:
         """Apply the rule to the transition into pass ``step`` (latent state
         ``latent``); returns whether some sample's endpoint is this pass.
@@ -298,7 +319,16 @@ class AdaptiveStopping:
                 patch_token_start,
                 compute_device=self.stopped.device,
                 sequence_parallel=sequence_parallel,
+                accelerated=accelerated,
             )
+            if sequence_parallel is not None:
+                import torch.distributed as dist
+
+                dist.broadcast(
+                    signal,
+                    src=sequence_parallel._group_src(0),
+                    group=sequence_parallel.group,
+                )
             self.signals.append(signal)
             self.consecutive_hits = torch.where(
                 signal < self.config.cutoff,
@@ -350,6 +380,21 @@ class AdaptiveStopping:
                     target,
                 )
             )
+
+    def can_be_endpoint(self, step: int, max_steps: int) -> bool:
+        """Whether pass ``step`` could be selected as an endpoint."""
+        if self.all_stopped:
+            return False
+        if step == max_steps:
+            return True
+        return (
+            step >= 2
+            and self.config.cutoff > 0.0
+            and (
+                self.config.patience == 1
+                or int(self.consecutive_hits.max()) + 1 >= self.config.patience
+            )
+        )
 
     def signal_history(self) -> Tensor:
         """The evaluated signals, ``(transitions, B)`` FP32 (pass 2 on, while

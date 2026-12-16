@@ -60,7 +60,11 @@ import numpy as np
 import torch
 from PIL import Image, ImageOps
 
-from loopmap.cli._arguments import positive_int, validate_num_gpus
+from loopmap.cli._arguments import (
+    add_schedule_arguments,
+    positive_int,
+    validate_num_gpus,
+)
 from loopmap.inference import LoopMapper, inference_size_hw, load_images
 from loopmap.models.adaptive_stopping import LATENT_TOKEN_RMSE_DEFAULT_CUTOFF
 from loopmap.models.memory_efficient_inference import MemoryEfficientInference
@@ -189,17 +193,12 @@ def _parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
         default=1,
         help="stopping rule: consecutive passes below the cutoff",
     )
-    loop.add_argument(
-        "--memory-efficient",
-        action="store_true",
-        help="run the loop in LoopMap's chunked schedule (same results, "
-        "less GPU memory)",
-    )
+    add_schedule_arguments(loop)
     loop.add_argument(
         "--chunk-tokens",
         type=int,
-        default=65536,
-        help="tokens per chunk with --memory-efficient",
+        default=None,
+        help="override tokens per chunk for memory-efficient inference",
     )
     parser.add_argument(
         "--long-side",
@@ -249,9 +248,54 @@ def _validate_output_path(
             parser.error(f"output parent is not a directory: {parent}")
 
 
+def _resolve_memory_option(
+    args: argparse.Namespace, device: torch.device
+) -> MemoryEfficientInference | str | dict[str, object]:
+    from loopmap.cli._arguments import resolve_cli_memory_option
+
+    memory_option = resolve_cli_memory_option(args)
+    if args.chunk_tokens is None:
+        return memory_option
+    if args.memory_efficient == "off":
+        raise ValueError(
+            "--chunk-tokens cannot be combined with --memory-efficient off"
+        )
+    from dataclasses import replace as dc_replace
+
+    from loopmap.models.accelerated import AcceleratedInference
+    from loopmap.models.memory_efficient_inference import (
+        resolve_memory_efficient,
+    )
+
+    acc_hint = (
+        AcceleratedInference.from_preset(
+            "low_vram" if args.accelerate == "low_vram" else "balanced"
+        )
+        if (device.type == "cuda" and args.accelerate != "off")
+        else None
+    )
+    base_mem = resolve_memory_efficient(
+        memory_option,
+        device=device,
+        accelerated=acc_hint,
+        sequence_parallel=args.num_gpus > 1,
+    )
+    return dc_replace(
+        base_mem
+        or MemoryEfficientInference(
+            quantize_weights=not getattr(args, "no_quantize_weights", False)
+        ),
+        chunk_tokens=args.chunk_tokens,
+    )
+
+
 def _preflight_options(
     parser: argparse.ArgumentParser, args: argparse.Namespace
-) -> tuple[list[int] | None, torch.device, MemoryEfficientInference | None]:
+) -> tuple[
+    list[int] | None,
+    torch.device,
+    MemoryEfficientInference | str | dict[str, object],
+]:
     if args.fps is not None and (not math.isfinite(args.fps) or args.fps <= 0):
         parser.error("--fps must be finite and positive")
     if args.long_side < PATCH_SIZE or args.long_side % PATCH_SIZE:
@@ -269,13 +313,7 @@ def _preflight_options(
             raise ValueError("--decode-steps must be within [1, --max-steps]")
         device = torch.device(args.device)
         validate_num_gpus(args.num_gpus, args.device)
-        memory_efficient_config = (
-            MemoryEfficientInference.from_mapping(
-                {"chunk_tokens": args.chunk_tokens}
-            )
-            if (args.memory_efficient or args.num_gpus > 1)
-            else None
-        )
+        memory_option = _resolve_memory_option(args, device)
     except (ValueError, RuntimeError) as error:
         parser.error(str(error))
     if not args.no_scene:
@@ -286,7 +324,7 @@ def _preflight_options(
                 f"scene export needs trimesh ({error}); "
                 "install trimesh or use --no-scene"
             )
-    return decode_steps, device, memory_efficient_config
+    return decode_steps, device, memory_option
 
 
 def _inspect_source(args: argparse.Namespace) -> _FrameSource:
@@ -448,9 +486,7 @@ def main() -> None:
     parser, args = _parse_args()
     output = Path(args.output)
     _validate_output_path(parser, output)
-    decode_steps, device, memory_efficient_config = _preflight_options(
-        parser, args
-    )
+    decode_steps, device, memory_option = _preflight_options(parser, args)
     source, selection = _prepare_keyframes(parser, args)
     keyframe_images, load_seconds = _load_keyframe_images(
         parser, args, source, selection
@@ -469,17 +505,17 @@ def main() -> None:
                     ParallelLoopMapper.from_checkpoint(
                         args.checkpoint,
                         num_gpus=args.num_gpus,
-                        memory_efficient=memory_efficient_config,
+                        accelerate=args.accelerate,
+                        memory_efficient=memory_option,
                     )
                 )
             else:
                 model = LoopMapper.from_checkpoint(
-                    args.checkpoint, device=device
+                    args.checkpoint,
+                    device=device,
+                    accelerate=args.accelerate,
+                    memory_efficient=memory_option,
                 )
-                if memory_efficient_config is not None:
-                    model.model.memory_efficient_inference = (
-                        memory_efficient_config
-                    )
         except (OSError, RuntimeError, ValueError) as error:
             parser.error(str(error))
         started = time.perf_counter()
@@ -496,6 +532,11 @@ def main() -> None:
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         loop_seconds = time.perf_counter() - started
+        acc_cfg = getattr(model, "accelerated_inference", None)
+        active_acc = acc_cfg.preset if acc_cfg is not None else "off"
+        active_mem = (
+            getattr(model, "memory_efficient_inference", None) is not None
+        )
     loop_result = result.loop
     fired = (
         "rule fired"
@@ -605,7 +646,8 @@ def main() -> None:
             value if math.isfinite(value) else None
             for value in loop_result.signals
         ],
-        "memory_efficient": memory_efficient_config is not None,
+        "accelerate": active_acc,
+        "memory_efficient": active_mem,
         "num_gpus": args.num_gpus,
         "load_seconds": load_seconds,
         "loop_seconds": loop_seconds,

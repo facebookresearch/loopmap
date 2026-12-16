@@ -108,7 +108,9 @@ mapper = LoopMapper.from_pretrained("facebook/loopmap", device="cuda")
 images = load_images(sorted(Path("frames").glob("*.jpg")))
 
 # Adaptive stopping: the primary result is K_stop, the iteration where the
-# stopping rule fires.
+# stopping rule fires. On single-GPU CUDA + Triton, accelerated inference and
+# chunked memory management are enabled automatically (accelerate="auto",
+# memory_efficient="auto").
 result = mapper.loop(images).primary
 result.camera_to_world, result.intrinsics
 result.depth, result.points
@@ -126,16 +128,27 @@ axes (+X right, +Y down, +Z forward), relative to the first view and up to a glo
 scale. See the [inference API](docs/api.md) for resize transforms, output shapes, checkpoint verification,
 and how to continue a loop after it has stopped.
 
-For long sequences, switch to the memory-efficient schedule to reduce peak GPU memory at larger frame counts:
+### Acceleration & Memory Presets
+
+`LoopMapper` exposes two consistent schedule options (`accelerate` and `memory_efficient`, both defaulting to `"auto"`),
+which can be set on the mapper or overridden per `.loop(...)` call:
 
 ```python
-from loopmap import MemoryEfficientInference
+# Default ("auto"): fused Triton kernels + hybrid dense/sparse global attention
+# ("balanced": dense up to 53,248 tokens, >= 2,560 sampled keys above) + chunked memory:
+mapper = LoopMapper.from_pretrained("facebook/loopmap", device="cuda")
 
-mapper.model.memory_efficient_inference = MemoryEfficientInference()
+# 16-24 GB consumer GPUs (automatically pairs smaller chunks & earlier host offload):
+mapper = LoopMapper.from_pretrained("facebook/loopmap", accelerate="low_vram")
+
+# Pure 1% sampled global attention at all lengths, or unaccelerated dense LoopMap:
+sparse_res = mapper.loop(images, accelerate="sparse").primary
+dense_res = mapper.loop(images, accelerate="off", memory_efficient="on").primary
 ```
 
 On a multi-GPU host, sequence-parallel inference splits one sequence's views across `P` GPUs (any `P >= 2`, with no
-head-count divisibility requirement) while keeping the `P = 1` memory-efficient math:
+head-count divisibility requirement), running accelerated fused kernels and hybrid dense/sparse global attention across
+all `P` GPUs by default (`accelerate="auto"`, `memory_efficient="auto"`):
 
 ```python
 from loopmap import ParallelLoopMapper
@@ -144,24 +157,35 @@ with ParallelLoopMapper.from_checkpoint("loopmap.safetensors", num_gpus=4) as sp
     result = sp.loop(images).primary
 ```
 
-All inference CLIs (`loopmap-infer`, `loopmap-demo`, `demo/demo_slam.py`, and `loopmap-benchmark-memory`) also
-accept `--num-gpus P`. Inside an existing `torchrun` process group, pass `sequence_parallel=True` to `LoopMapper.loop`.
+All inference CLIs (`loopmap-infer`, `loopmap-demo`, `demo/demo_slam.py`, and `loopmap-benchmark-memory`) accept
+`--accelerate {auto,balanced,sparse,low_vram,off}`, `--memory-efficient {auto,on,offload,low_vram,off}`, and `--num-gpus P`.
+Inside an existing `torchrun` process group, pass `sequence_parallel=True` to `LoopMapper.loop`.
 See [API](docs/api.md) and [model contracts](docs/model.md) for details.
 
 ---
 
 ## Runtime and GPU Memory
 
-End-to-end benchmarks on a single NVIDIA H200 (141 GB, `624×416` inputs, 4 iterations, BF16 autocast with TF32 enabled for FP32 ops):
+With `accelerate="auto"` and `memory_efficient="auto"` (enabled by default on `LoopMapper` and `ParallelLoopMapper`), LoopMap uses fused Triton LayerNorm/RoPE/MLP kernels, hybrid dense / [ASAP3R](https://asap3r.github.io/) importance-sampled global attention, and per-channel INT8 trunk weight quantization (`W8A16`, cutting resident GPU weights from 4.27 GiB to **1.81 GiB** with negligible accuracy impact), achieving up to **13.6×** faster inference at 500 frames on a single GPU and scaling to 100 frames in **7.9 GiB**, 1,000 frames in **22.1 GiB**, and 2,000 frames within **41.8 GiB** VRAM (or 500 frames in **11.9 GiB** under `accelerate="low_vram"`).
+
+### Single-GPU acceleration (`624×416` inputs, 4 iterations, BF16 autocast + TF32, NVIDIA A100 80 GB)
+
+| Mode | 1 frame | 16 frames | 100 frames | 500 frames | 1000 frames | 2000 frames |
+|---|---|---|---|---|---|---|
+| Plain (`accelerate="off", memory_efficient="off"`) | 4.45 GiB / 0.3 s | 6.02 GiB / 1.8 s | 12.62 GiB / 27.9 s | 45.95 GiB / 562.2 s | OOM | OOM |
+| **Accelerated (`auto` / `balanced`, default)** | **1.99 GiB / 0.4 s** | **3.54 GiB / 1.2 s** | **7.90 GiB / 6.8 s** | **31.51 GiB / 41.3 s** | **22.05 GiB / 205.1 s** | **41.84 GiB / 539.0 s** |
+| Accelerated (`low_vram`) | 1.99 GiB / 0.4 s | 3.54 GiB / 1.3 s | 7.83 GiB / 6.9 s | 11.87 GiB / 99.5 s | 21.90 GiB / 216.9 s | 40.4 GiB / 537 s |
+
+### Unaccelerated dense schedules (`624×416` inputs, 4 iterations, BF16 autocast + TF32, NVIDIA H200 141 GB)
 
 | Mode | 10 frames | 100 frames | 500 frames | 1000 frames | 2000 frames |
 |---|---|---|---|---|---|
-| Plain | 5.54 GiB / 0.62 s | 12.61 GiB / 11.1 s | 45.94 GiB / 222 s | 87.61 GiB / 899 s | OOM |
-| Memory-efficient | 5.58 GiB / 0.68 s | 12.04 GiB / 11.8 s | 32.48 GiB / 216 s | 57.43 GiB / 835 s | 107.33 GiB / 3371 s |
-| Memory-efficient + offload | 5.19 GiB / 1.86 s | 8.25 GiB / 23.7 s | 13.04 GiB / 279 s | 18.31 GiB / 968 s | 28.85 GiB / 3605 s |
+| Plain (`accelerate="off", memory_efficient="off"`) | 5.54 GiB / 0.62 s | 12.61 GiB / 11.1 s | 45.94 GiB / 222 s | 87.61 GiB / 899 s | OOM |
+| Memory-efficient (`accelerate="off", memory_efficient="on"`) | 5.58 GiB / 0.68 s | 12.04 GiB / 11.8 s | 32.48 GiB / 216 s | 57.43 GiB / 835 s | 107.33 GiB / 3371 s |
+| Memory-efficient + offload (`accelerate="off", memory_efficient="offload"`) | 5.19 GiB / 1.86 s | 8.25 GiB / 23.7 s | 13.04 GiB / 279 s | 18.31 GiB / 968 s | 28.85 GiB / 3605 s |
 
-Peak GPU memory covers weights (4.27 GiB) through decoded outputs and is independent of iteration count.
-See [docs/benchmarks.md](docs/benchmarks.md) for the full 1–2,000-frame tables, reserved VRAM and host RAM notes, and the `loopmap-benchmark-memory` reproduction command.
+Peak GPU memory covers weights (**1.81 GiB** with default W8A16 trunk weight quantization, or 4.27 GiB under `Plain`) through decoded outputs and is independent of iteration count. On end-to-end keyframe SLAM sequences on a single NVIDIA H100 (96 GB), the default `balanced` schedule delivers a **4.5× mean (2.7× median)** speedup over dense LoopMap with negligible accuracy change (`-0.39` ATE AUC@5cm points across 226 sequences) and completes long trajectories on 1 GPU that otherwise require multi-GPU sequence parallelism.
+See [docs/benchmarks.md](docs/benchmarks.md) for the full 1–2,000-frame tables, accuracy retention details, and `loopmap-benchmark-memory` reproduction commands.
 
 ---
 
@@ -199,4 +223,5 @@ LoopMap is released under the FAIR Noncommercial Research License; see [LICENSE]
 ## Acknowledgments
 
 LoopMap builds on [VGGT-Ω](https://github.com/facebookresearch/vggt-omega) and its
-[DINOv3](https://github.com/facebookresearch/dinov3) image encoder, and uses VGGT's sky segmentation in the demos.
+[DINOv3](https://github.com/facebookresearch/dinov3) image encoder, [ASAP3R](https://asap3r.github.io/) for clustered
+importance-sampled global attention in accelerated inference, and VGGT's sky segmentation in the demos.

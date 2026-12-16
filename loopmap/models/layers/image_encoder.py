@@ -9,6 +9,8 @@
 import torch
 import torch.nn as nn
 
+from loopmap.models.accelerated.config import device_supports_bf16_autocast
+
 from .vision_transformer import DinoVisionTransformer
 
 # ImageNet normalization of the DINOv3 encoder's input.
@@ -76,7 +78,7 @@ class ImageEncoder(nn.Module):
         with torch.autocast(
             device_type=images.device.type,
             dtype=torch.bfloat16,
-            enabled=images.device.type == "cuda",
+            enabled=device_supports_bf16_autocast(images.device),
             cache_enabled=False,
         ):
             patch_tokens = self.patch_embed(normalized)

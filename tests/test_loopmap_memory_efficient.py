@@ -110,6 +110,7 @@ def _schedule(
         return MemoryEfficientInference(
             chunk_tokens=chunk_tokens,
             host_offload_above_patches=host_offload_above_patches,
+            quantize_weights=False,
         )
 
 
@@ -354,9 +355,13 @@ def test_cuda_schedule_is_bitwise() -> None:
         with torch.autocast("cuda", dtype=torch.bfloat16):
             expected = _forward(loopmap, images, None, steps=(1, 2))
             for schedule in (
-                MemoryEfficientInference(chunk_tokens=MIN_CHUNK_TOKENS),
                 MemoryEfficientInference(
-                    chunk_tokens=MIN_CHUNK_TOKENS, host_offload_above_patches=0
+                    chunk_tokens=MIN_CHUNK_TOKENS, quantize_weights=False
+                ),
+                MemoryEfficientInference(
+                    chunk_tokens=MIN_CHUNK_TOKENS,
+                    host_offload_above_patches=0,
+                    quantize_weights=False,
                 ),
             ):
                 _assert_same(

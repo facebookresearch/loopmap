@@ -24,11 +24,13 @@ import torch
 
 from loopmap.cli._arguments import (
     RESIZE_POLICIES,
+    add_schedule_arguments,
     empty_output_directory,
     image_paths,
     nonnegative_finite,
     patch_multiple,
     positive_int,
+    resolve_cli_memory_option,
     validate_device,
     validate_num_gpus,
 )
@@ -119,6 +121,7 @@ def main() -> None:
         default=1,
         help="sequence-parallel CUDA GPUs on this host (default: 1)",
     )
+    add_schedule_arguments(parser)
     args = parser.parse_args()
     requested = args.decode_steps or []
     if requested and requested[-1] > args.max_steps:
@@ -140,28 +143,35 @@ def main() -> None:
         "cutoff": args.cutoff,
         "patience": args.patience,
     }
+    mem_opt = resolve_cli_memory_option(args)
     with ExitStack() as stack:
         try:
             if args.num_gpus > 1:
                 model = stack.enter_context(
                     ParallelLoopMapper.from_checkpoint(
-                        args.checkpoint, num_gpus=args.num_gpus
+                        args.checkpoint,
+                        num_gpus=args.num_gpus,
+                        accelerate=args.accelerate,
+                        memory_efficient=mem_opt,
                     )
                 )
             else:
                 model = LoopMapper.from_checkpoint(
-                    args.checkpoint, device=args.device
+                    args.checkpoint,
+                    device=args.device,
+                    accelerate=args.accelerate,
+                    memory_efficient=mem_opt,
                 )
+            started = time.perf_counter()
+            result = model.loop(
+                images,
+                max_steps=args.max_steps,
+                decode_steps=requested,
+                adaptive_stopping=rule,
+            )
+            elapsed = time.perf_counter() - started
         except (OSError, RuntimeError, ValueError) as error:
             parser.error(str(error))
-        started = time.perf_counter()
-        result = model.loop(
-            images,
-            max_steps=args.max_steps,
-            decode_steps=requested,
-            adaptive_stopping=rule,
-        )
-        elapsed = time.perf_counter() - started
     fired = (
         "rule fired" if result.stopped else "rule did not fire within max_steps"
     )
