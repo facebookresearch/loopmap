@@ -125,14 +125,13 @@ class DenseHead(nn.Module):
         prediction_channels = self.final_shuffle_factor**2
         self.proj = _make_prediction_head(features, prediction_channels)
 
-    def forward(
+    def _validate_forward_inputs(
         self,
         aggregated_tokens_list: list[torch.Tensor | None],
         images: torch.Tensor,
         patch_token_start: int,
-        frames_chunk_size: int | None = 8,
-    ) -> torch.Tensor:
-        """Decode depth ``(B, F, H, W, 1)`` from the cached tokens."""
+        frames_chunk_size: int | None,
+    ) -> tuple[int, int | None]:
         if images.ndim != 5:
             raise ValueError(
                 "DenseHead images must have shape (B, F, C, H, W)."
@@ -185,6 +184,20 @@ class DenseHead(nn.Module):
                     f"(B, F, T, C) shape {expected_shape}, got "
                     f"{tuple(tokens.shape)}."
                 )
+        return patch_token_start, frames_chunk_size
+
+    def forward(
+        self,
+        aggregated_tokens_list: list[torch.Tensor | None],
+        images: torch.Tensor,
+        patch_token_start: int,
+        frames_chunk_size: int | None = 8,
+    ) -> torch.Tensor:
+        """Decode depth ``(B, F, H, W, 1)`` from the cached tokens."""
+        patch_token_start, frames_chunk_size = self._validate_forward_inputs(
+            aggregated_tokens_list, images, patch_token_start, frames_chunk_size
+        )
+        batch_size, num_frames = images.shape[:2]
 
         if batch_size > 1:
             # Every image decodes independently, so chunk over all B * F
