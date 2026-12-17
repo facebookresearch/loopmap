@@ -20,6 +20,40 @@ _OPENCV_TO_GLTF = np.diag([1.0, -1.0, -1.0])
 FRUSTUM_RGBA = (214, 40, 57, 255)  # LoopMap red (#d62839).
 
 
+def _validated_selection(
+    points: np.ndarray,
+    images: np.ndarray,
+    keep_mask: np.ndarray | None,
+    frames: Sequence[int] | None,
+    max_points: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, int, np.ndarray]:
+    """``select_points`` inputs as arrays, after checking their shapes, plus
+    the selected frame indices."""
+    points, images = np.asarray(points), np.asarray(images)
+    if points.ndim != 4 or points.shape[-1] != 3:
+        raise ValueError("points must have shape (V, H, W, 3)")
+    views, height, width, _ = points.shape
+    if images.shape != (views, 3, height, width):
+        raise ValueError("images must have shape (V, 3, H, W) matching points")
+    if keep_mask is not None:
+        keep_mask = np.asarray(keep_mask)
+        if keep_mask.shape != points.shape[:-1] or keep_mask.dtype != np.bool_:
+            raise ValueError(
+                "keep_mask must be boolean and match the (V, H, W) grid"
+            )
+    max_points = index(max_points)
+    if max_points < 0:
+        raise ValueError("max_points must be nonnegative")
+    selected = (
+        np.arange(views)
+        if frames is None
+        else np.array([index(frame) for frame in frames], dtype=np.int64)
+    )
+    if np.any((selected < 0) | (selected >= views)):
+        raise ValueError("frame indices must be within the point grid")
+    return points, images, keep_mask, max_points, selected
+
+
 def select_points(
     points: np.ndarray,
     images: np.ndarray,
@@ -43,28 +77,10 @@ def select_points(
         max_points: Randomly subsample to at most this many points (browser
         memory).
     """
-    points, images = np.asarray(points), np.asarray(images)
-    if points.ndim != 4 or points.shape[-1] != 3:
-        raise ValueError("points must have shape (V, H, W, 3)")
-    views, height, width, _ = points.shape
-    if images.shape != (views, 3, height, width):
-        raise ValueError("images must have shape (V, 3, H, W) matching points")
-    if keep_mask is not None:
-        keep_mask = np.asarray(keep_mask)
-        if keep_mask.shape != points.shape[:-1] or keep_mask.dtype != np.bool_:
-            raise ValueError(
-                "keep_mask must be boolean and match the (V, H, W) grid"
-            )
-    max_points = index(max_points)
-    if max_points < 0:
-        raise ValueError("max_points must be nonnegative")
-    selected = (
-        np.arange(views)
-        if frames is None
-        else np.array([index(frame) for frame in frames], dtype=np.int64)
+    points, images, keep_mask, max_points, selected = _validated_selection(
+        points, images, keep_mask, frames, max_points
     )
-    if np.any((selected < 0) | (selected >= views)):
-        raise ValueError("frame indices must be within the point grid")
+    _, height, width, _ = points.shape
     rgb_grid = images.transpose(0, 2, 3, 1)
     # Keep only a per-pixel mask and gather dense values for a bounded chunk at
     # a time. After sampling ranks, gather coordinates/colors only for results.
@@ -216,6 +232,38 @@ def wireframe_mesh(vertices: np.ndarray, edges: np.ndarray, radius: float):
     return trimesh.util.concatenate(tubes)
 
 
+def _validated_cameras(
+    camera_to_world: np.ndarray | None,
+    intrinsics: np.ndarray | None,
+    size_hw: tuple[int, int] | None,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """``reconstruction_scene`` camera inputs as arrays (unchanged when none is
+    given), after checking that they come together with matching shapes."""
+    provided = [
+        item is not None for item in (camera_to_world, intrinsics, size_hw)
+    ]
+    if any(provided) and not all(provided):
+        raise ValueError(
+            "camera_to_world, intrinsics, and size_hw are required together"
+        )
+    if all(provided):
+        camera_to_world, intrinsics = (
+            np.asarray(camera_to_world),
+            np.asarray(intrinsics),
+        )
+        if (
+            camera_to_world.ndim != 3
+            or camera_to_world.shape[1:] != (4, 4)
+            or intrinsics.shape != (len(camera_to_world), 3, 3)
+        ):
+            raise ValueError(
+                "expected one (3, 3) intrinsics matrix per (4, 4) pose"
+            )
+        if not np.isfinite(camera_to_world).all():
+            raise ValueError("camera poses must be finite")
+    return camera_to_world, intrinsics
+
+
 def reconstruction_scene(
     points: np.ndarray,
     colors: np.ndarray,
@@ -245,28 +293,9 @@ def reconstruction_scene(
         raise ValueError("points and colors must have matching (N, 3) shapes")
     if not np.isfinite(points).all() or not np.isfinite(colors).all():
         raise ValueError("scene points and colors must be finite")
-    provided = [
-        item is not None for item in (camera_to_world, intrinsics, size_hw)
-    ]
-    if any(provided) and not all(provided):
-        raise ValueError(
-            "camera_to_world, intrinsics, and size_hw are required together"
-        )
-    if all(provided):
-        camera_to_world, intrinsics = (
-            np.asarray(camera_to_world),
-            np.asarray(intrinsics),
-        )
-        if (
-            camera_to_world.ndim != 3
-            or camera_to_world.shape[1:] != (4, 4)
-            or intrinsics.shape != (len(camera_to_world), 3, 3)
-        ):
-            raise ValueError(
-                "expected one (3, 3) intrinsics matrix per (4, 4) pose"
-            )
-        if not np.isfinite(camera_to_world).all():
-            raise ValueError("camera poses must be finite")
+    camera_to_world, intrinsics = _validated_cameras(
+        camera_to_world, intrinsics, size_hw
+    )
     if center is None:
         center = np.median(points, axis=0) if len(points) else np.zeros(3)
     center = np.asarray(center)
