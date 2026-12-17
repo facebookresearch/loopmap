@@ -314,6 +314,32 @@ class SlamResult:
         return mask
 
 
+def _resumed_timeline(
+    resume: LoopState,
+    keyframe_images: Tensor | None,
+    keyframes: np.ndarray,
+    num_frames: int,
+    timestamps: np.ndarray | None,
+) -> np.ndarray:
+    if keyframe_images is not None:
+        raise ValueError("pass either keyframe_images or resume, not both")
+    saved = getattr(resume, "_loopmap_slam_timeline", None)
+    if saved is None:
+        raise ValueError("resume must be a state returned by run_keyframe_slam")
+    saved_positions, saved_timestamps = saved
+    if len(saved_timestamps) != num_frames or not np.array_equal(
+        saved_positions, keyframes
+    ):
+        raise ValueError(
+            "resumed SLAM requires the same keyframe positions and length"
+        )
+    if timestamps is not None and not np.array_equal(
+        _time_axis(timestamps, num_frames), saved_timestamps
+    ):
+        raise ValueError("resumed SLAM must keep the same timestamps")
+    return saved_timestamps
+
+
 def run_keyframe_slam(
     model: LoopMapper,
     keyframe_images: Tensor | None,
@@ -340,25 +366,9 @@ def run_keyframe_slam(
     if keyframes[0] != 0 or keyframes[-1] != num_frames - 1:
         raise ValueError("keyframes must span frame 0 through the last frame")
     if resume is not None:
-        if keyframe_images is not None:
-            raise ValueError("pass either keyframe_images or resume, not both")
-        saved = getattr(resume, "_loopmap_slam_timeline", None)
-        if saved is None:
-            raise ValueError(
-                "resume must be a state returned by run_keyframe_slam"
-            )
-        saved_positions, saved_timestamps = saved
-        if len(saved_timestamps) != num_frames or not np.array_equal(
-            saved_positions, keyframes
-        ):
-            raise ValueError(
-                "resumed SLAM requires the same keyframe positions and length"
-            )
-        if timestamps is not None and not np.array_equal(
-            _time_axis(timestamps, num_frames), saved_timestamps
-        ):
-            raise ValueError("resumed SLAM must keep the same timestamps")
-        timeline = saved_timestamps
+        timeline = _resumed_timeline(
+            resume, keyframe_images, keyframes, num_frames, timestamps
+        )
     else:
         if (
             keyframe_images is None
