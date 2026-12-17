@@ -102,30 +102,10 @@ def _sample_pixels(
     return masks, _fair_budgets(counts, max_points)
 
 
-def write_colmap_zip(
-    path: str | Path,
-    *,
-    camera_to_world: np.ndarray,
-    intrinsics: np.ndarray,
-    points: np.ndarray,
-    images: np.ndarray,
-    max_points: int = 100_000,
-    keep_mask: np.ndarray | None = None,
-    filter_black: bool = False,
-    filter_white: bool = False,
-) -> None:
-    """Write a ZIP with ``sparse/0/*.bin`` and the corresponding PNG images.
-
-    ``images`` is normalized RGB (V, 3, H, W), ``points`` is (V, H, W, 3),
-    ``camera_to_world`` is (V, 4, 4), and ``intrinsics`` is (V, 3, 3). The
-    optional boolean ``keep_mask`` selects pixels in (V, H, W). Poses must
-    be rigid SE(3) transforms and intrinsics standard zero-skew pinhole K.
-    World poses and scale are preserved at inference resolution. At most
-    ``max_points`` eligible pixels are sampled, balanced across views as far as
-    their available pixels allow. Nonfinite colors are black in the PNG and
-    are not used for points. Each sample has one source observation, not a
-    matched multi-view track; the export is not a bundle-adjustment input.
-    """
+def _validate_inputs(
+    camera_to_world, intrinsics, points, images, keep_mask, max_points
+):
+    """Check shapes, finiteness, intrinsics and ``max_points``; return it."""
     if images.ndim != 4 or images.shape[1] != 3:
         raise ValueError("images must be (V, 3, H, W)")
     views, _, height, width = images.shape
@@ -158,6 +138,37 @@ def write_colmap_zip(
     max_points = operator.index(max_points)
     if max_points < 0:
         raise ValueError("max_points must be nonnegative")
+    return max_points
+
+
+def write_colmap_zip(
+    path: str | Path,
+    *,
+    camera_to_world: np.ndarray,
+    intrinsics: np.ndarray,
+    points: np.ndarray,
+    images: np.ndarray,
+    max_points: int = 100_000,
+    keep_mask: np.ndarray | None = None,
+    filter_black: bool = False,
+    filter_white: bool = False,
+) -> None:
+    """Write a ZIP with ``sparse/0/*.bin`` and the corresponding PNG images.
+
+    ``images`` is normalized RGB (V, 3, H, W), ``points`` is (V, H, W, 3),
+    ``camera_to_world`` is (V, 4, 4), and ``intrinsics`` is (V, 3, 3). The
+    optional boolean ``keep_mask`` selects pixels in (V, H, W). Poses must
+    be rigid SE(3) transforms and intrinsics standard zero-skew pinhole K.
+    World poses and scale are preserved at inference resolution. At most
+    ``max_points`` eligible pixels are sampled, balanced across views as far as
+    their available pixels allow. Nonfinite colors are black in the PNG and
+    are not used for points. Each sample has one source observation, not a
+    matched multi-view track; the export is not a bundle-adjustment input.
+    """
+    max_points = _validate_inputs(
+        camera_to_world, intrinsics, points, images, keep_mask, max_points
+    )
+    views, _, height, width = images.shape
 
     # COLMAP writes a world-to-camera quaternion in (w, x, y, z) order.
     rotation = camera_to_world[:, :3, :3].transpose(0, 2, 1).astype(np.float64)
