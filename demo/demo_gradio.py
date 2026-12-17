@@ -799,39 +799,13 @@ def render(
             )
             return data, points, colors
 
-        steps = []
-        stop_selected = None
-        for step, path in passes.items():
-            glb = run / f"scene_K{step}_{key}.glb"
-            label = f"K = {step}" + (" (K_stop)" if step == stop_pass else "")
-            steps.append((step, label, glb))
-            if glb.exists():
-                continue
-            if not shared:
-                stop_selected = selected(stop_npz)
-                _, reference, _ = stop_selected
-                center = (
-                    np.median(reference, axis=0)
-                    if len(reference)
-                    else np.zeros(3)
-                )
-                extent = (
-                    float(
-                        np.percentile(
-                            np.linalg.norm(reference - center, axis=1), 90
-                        )
-                    )
-                    if len(reference)
-                    else 1.0
-                )
-                shared.update(
-                    center=center, camera_scale=0.1 * max(extent, 1e-6)
-                )
-            if path == stop_npz and stop_selected is not None:
-                data, points, colors = stop_selected
-                stop_selected = None
-            else:
-                data, points, colors = selected(path)
+        def export_scene(
+            step: int,
+            glb: Path,
+            data: dict[str, np.ndarray],
+            points: np.ndarray,
+            colors: np.ndarray,
+        ) -> None:
             cameras = (
                 (
                     data["camera_to_world"],
@@ -859,6 +833,41 @@ def render(
                             center=shared["center"],
                         )
             _atomic_export_glb(scene, glb)
+
+        def set_shared_frame(reference: np.ndarray) -> None:
+            center = (
+                np.median(reference, axis=0) if len(reference) else np.zeros(3)
+            )
+            extent = (
+                float(
+                    np.percentile(
+                        np.linalg.norm(reference - center, axis=1), 90
+                    )
+                )
+                if len(reference)
+                else 1.0
+            )
+            shared.update(center=center, camera_scale=0.1 * max(extent, 1e-6))
+
+        steps = []
+        stop_selected = None
+        for step, path in passes.items():
+            glb = run / f"scene_K{step}_{key}.glb"
+            label = f"K = {step}" + (" (K_stop)" if step == stop_pass else "")
+            steps.append((step, label, glb))
+            if glb.exists():
+                continue
+            if not shared:
+                stop_selected = selected(stop_npz)
+                _, reference, _ = stop_selected
+                set_shared_frame(reference)
+            # Reuse the K_stop selection for framing and export (D137628517).
+            if path == stop_npz and stop_selected is not None:
+                data, points, colors = stop_selected
+                stop_selected = None
+            else:
+                data, points, colors = selected(path)
+            export_scene(step, glb, data, points, colors)
         initial = list(passes).index(shown)
         return (
             viewer_html(steps, initial),
