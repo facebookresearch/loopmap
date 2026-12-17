@@ -139,6 +139,21 @@ def _is_low_bandwidth_gpu(device_index: int) -> bool:
     return False
 
 
+@lru_cache(maxsize=8)
+def _is_sm100_or_newer(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index)[0] >= 10
+
+
+def _assign_cluster_block(
+    num_queries: int, num_clusters: int, device: torch.device
+) -> int:
+    if device.type == "cuda" and _is_sm100_or_newer(
+        0 if device.index is None else device.index
+    ):
+        return 64
+    return 128 if (num_queries >= 262_144 and num_clusters >= 128) else 64
+
+
 def count_query_clusters(num_queries: int) -> int:
     """Choose the cluster count per head for ``num_queries`` tokens."""
     return max(
@@ -283,8 +298,8 @@ def _assign_to_centroids(
         .contiguous()
     )
     half_norms = (0.5 * (rounded.float() ** 2).sum(-1)).contiguous()
-    block_clusters = (
-        128 if (num_queries >= 262_144 and num_clusters >= 128) else 64
+    block_clusters = _assign_cluster_block(
+        num_queries, num_clusters, queries.device
     )
     _assign_clusters_kernel[(triton.cdiv(num_queries, 128), num_heads)](
         queries,

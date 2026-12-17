@@ -61,6 +61,11 @@
   ``nn.Linear`` subclass preservation, ``--no-quantize-weights`` / mapping merge
   with ``"auto"``, per-call ``quantize_weights`` mismatch guards, and odd-shape
   CUDA Triton vs. PyTorch W8A16 dequantization parity.
+- test_assign_cluster_block_sm100_and_large_sums_parity: verifies
+  ``_assign_cluster_block`` caps ``BLOCK_CLUSTERS`` at 64 on SM100+ GPUs (while
+  preserving 128 on SM80/SM90 above 262,144 queries), and on CUDA verifies
+  ``_assign_to_centroids(..., has_sums=True)`` matches exact PyTorch centroid
+  sums and counts above the 262,144-query threshold.
 """
 
 from __future__ import annotations
@@ -1439,3 +1444,82 @@ def test_w8a16_edge_cases_inference_mode_partial_load_and_overrides() -> None:
         got = _dequantize_int8_rows(wq, ws, torch.bfloat16)
         ref = (wq.to(torch.float32) * ws.unsqueeze(1)).to(torch.bfloat16)
         assert torch.equal(got, ref)
+
+
+def test_assign_cluster_block_sm100_and_large_sums_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopmap.models.accelerated import sparse_ops
+
+    cuda0 = torch.device("cuda", 0)
+    try:
+        sparse_ops._is_sm100_or_newer.cache_clear()
+        monkeypatch.setattr(
+            torch.cuda, "get_device_capability", lambda _i=0: (10, 3)
+        )
+        assert sparse_ops._assign_cluster_block(380_000, 800, cuda0) == 64
+
+        sparse_ops._is_sm100_or_newer.cache_clear()
+        monkeypatch.setattr(
+            torch.cuda, "get_device_capability", lambda _i=0: (9, 0)
+        )
+        assert sparse_ops._assign_cluster_block(380_000, 800, cuda0) == 128
+        assert sparse_ops._assign_cluster_block(200_000, 800, cuda0) == 64
+    finally:
+        sparse_ops._is_sm100_or_newer.cache_clear()
+        monkeypatch.undo()
+
+    if not torch.cuda.is_available():
+        return
+
+    torch.manual_seed(101)
+    num_heads, num_queries, num_clusters, head_dim = 2, 266_240, 160, 64
+    queries = torch.randn(
+        num_heads,
+        num_queries,
+        head_dim,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    centroids = torch.randn(
+        num_heads,
+        num_clusters,
+        head_dim,
+        device="cuda",
+        dtype=torch.float32,
+    )
+    asgn, _, sums, sizes = sparse_ops._assign_to_centroids(
+        queries,
+        centroids,
+        has_sums=True,
+        need_assignment=True,
+        need_best=False,
+    )
+    _, _, sums_nostore, sizes_nostore = sparse_ops._assign_to_centroids(
+        queries,
+        centroids,
+        has_sums=True,
+        need_assignment=False,
+        need_best=False,
+    )
+    assert asgn is not None and sums is not None and sizes is not None
+    assert sums_nostore is not None and sizes_nostore is not None
+
+    ref_sums = torch.zeros_like(sums)
+    ref_sizes = torch.zeros_like(sizes)
+    head_offsets = (
+        torch.arange(num_heads, device="cuda", dtype=torch.int64)[:, None]
+        * num_clusters
+    )
+    flat_dest = (asgn.long() + head_offsets).reshape(-1)
+    ref_sums.index_add_(
+        0, flat_dest, queries.reshape(-1, head_dim).to(torch.float32)
+    )
+    ref_sizes.index_add_(
+        0, flat_dest, torch.ones_like(flat_dest, dtype=torch.float32)
+    )
+
+    assert torch.equal(sizes, ref_sizes)
+    assert torch.equal(sizes_nostore, ref_sizes)
+    assert torch.allclose(sums, ref_sums, atol=1e-1, rtol=1e-3)
+    assert torch.allclose(sums_nostore, ref_sums, atol=1e-1, rtol=1e-3)
