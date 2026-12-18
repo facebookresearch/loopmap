@@ -69,6 +69,13 @@ import torch
 
 from loopmap.cli._arguments import add_schedule_arguments
 from loopmap.inference import LoopMapper, inference_size_hw, load_images
+from loopmap.models._device import (
+    default_device,
+    device_empty_cache,
+    device_synchronize,
+    is_accelerator_device,
+    oom_error_types,
+)
 from loopmap.models.accelerated import ACCELERATE_PRESETS
 from loopmap.models.adaptive_stopping import LATENT_TOKEN_RMSE_DEFAULT_CUTOFF
 from loopmap.slam import (
@@ -383,8 +390,7 @@ def keep_state(result_dir: str, state) -> None:
         STATES.move_to_end(result_dir)
         while len(STATES) > getattr(ARGS, "keep_states", 4):
             STATES.popitem(last=False)
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    device_empty_cache()
 
 
 def pass_choices(result: Path, stop_step: int) -> list[str]:
@@ -1066,9 +1072,8 @@ def reconstruct(
                     memory_efficient=mem_opt,
                     return_state=True,
                 )
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
-    except torch.cuda.OutOfMemoryError as error:
+            device_synchronize()
+    except oom_error_types() as error:
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -1128,8 +1133,7 @@ def reconstruct(
     keep_state(str(run), result.state)
     del result
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    device_empty_cache()
 
     fired = (
         "the stopping rule fired"
@@ -1349,9 +1353,8 @@ def reconstruct_slam(
                     timestamps=timestamps,
                     return_state=True,
                 )
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
-    except torch.cuda.OutOfMemoryError as error:
+            device_synchronize()
+    except oom_error_types() as error:
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -1428,8 +1431,7 @@ def reconstruct_slam(
     keep_state(str(result_dir), loop.state)
     del result, loop
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    device_empty_cache()
 
     rate = f" ({stream_hz / stride:.2f} keyframes/s)" if stream_hz else ""
     fired = (
@@ -1607,9 +1609,8 @@ def continue_loop(
                     else None,
                 )
                 loop = continued.loop if slam else continued
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
-    except torch.cuda.OutOfMemoryError as error:
+            device_synchronize()
+    except oom_error_types() as error:
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -1691,8 +1692,7 @@ def continue_loop(
     keep_state(str(result), loop.state)
     del continued, loop, state, initial_stop, target
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    device_empty_cache()
 
     fired = (
         f"the stopping rule fired at pass {summary['stop_step']}"
@@ -1871,12 +1871,13 @@ def build_app():
                                 "view."
                             ),
                         )
-                        is_cpu = (
-                            ARGS is not None
-                            and torch.device(
-                                getattr(ARGS, "device", "cpu")
-                            ).type
-                            != "cuda"
+                        dev_str = (
+                            getattr(ARGS, "device", "cpu")
+                            if ARGS is not None
+                            else "cpu"
+                        )
+                        is_cpu = dev_str != "mlx" and not is_accelerator_device(
+                            torch.device(dev_str)
                         )
                         acc_choices = (
                             ["auto", "off"]
@@ -2281,9 +2282,7 @@ def main() -> None:
     parser.add_argument(
         "--checkpoint", required=True, help="LoopMap checkpoint (.safetensors)"
     )
-    parser.add_argument(
-        "--device", default="cuda" if torch.cuda.is_available() else "cpu"
-    )
+    parser.add_argument("--device", default=default_device())
     parser.add_argument(
         "--workdir",
         default="runs/gradio",

@@ -47,7 +47,12 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .accelerated.config import device_supports_bf16_autocast
+from loopmap.models._device import (
+    device_compute_dtype,
+    is_accelerator_device,
+    is_unified_memory_device,
+)
+
 from .sequence_parallel_inference import SequenceParallelInference
 
 # Which cached aggregator layers a trajectory step keeps for its caller: all of
@@ -199,14 +204,23 @@ def resolve_memory_efficient(
     if options is False or options == "off":
         return None
     if options == "auto":
-        if device.type != "cuda" and not sequence_parallel:
+        is_accel = is_accelerator_device(device)
+        if not is_accel and not sequence_parallel:
             return None
+        unified = is_unified_memory_device(device)
         if getattr(accelerated, "preset", None) == "low_vram":
-            return MemoryEfficientInference.from_preset("low_vram")
-        if device.type == "cuda":
+            return MemoryEfficientInference(
+                chunk_tokens=LOW_VRAM_CHUNK_TOKENS,
+                host_offload_above_patches=(
+                    None if unified else LOW_VRAM_OFFLOAD_ABOVE_PATCHES
+                ),
+            )
+        if is_accel:
             return MemoryEfficientInference(
                 chunk_tokens=65_536,
-                host_offload_above_patches=DEFAULT_OFFLOAD_ABOVE_PATCHES,
+                host_offload_above_patches=(
+                    None if unified else DEFAULT_OFFLOAD_ABOVE_PATCHES
+                ),
             )
         return MemoryEfficientInference.from_preset("on")
     if isinstance(options, MemoryEfficientInference):
@@ -627,10 +641,11 @@ def refine_latent_memory_efficient(
         tokens[batches, frames] = chunk_input
     assert tokens is not None
 
+    autocast_dtype = device_compute_dtype(device)
     with torch.autocast(
         device_type=device.type,
-        dtype=torch.bfloat16,
-        enabled=device_supports_bf16_autocast(device),
+        dtype=autocast_dtype or torch.bfloat16,
+        enabled=autocast_dtype is not None,
         cache_enabled=False,
     ):
         outputs = aggregate_tokens_memory_efficient(

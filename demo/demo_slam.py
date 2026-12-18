@@ -66,6 +66,11 @@ from loopmap.cli._arguments import (
     validate_num_gpus,
 )
 from loopmap.inference import LoopMapper, inference_size_hw, load_images
+from loopmap.models._device import (
+    default_device,
+    device_synchronize,
+    is_accelerator_device,
+)
 from loopmap.models.adaptive_stopping import LATENT_TOKEN_RMSE_DEFAULT_CUTOFF
 from loopmap.models.memory_efficient_inference import MemoryEfficientInference
 from loopmap.sequence_parallel import ParallelLoopMapper
@@ -223,14 +228,12 @@ def _parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
         action="store_true",
         help="skip keyframes.ply and scene.glb",
     )
-    parser.add_argument(
-        "--device", default="cuda" if torch.cuda.is_available() else "cpu"
-    )
+    parser.add_argument("--device", default=default_device())
     parser.add_argument(
         "--num-gpus",
         type=positive_int,
         default=1,
-        help="sequence-parallel CUDA GPUs on this host (default: 1)",
+        help="sequence-parallel GPUs on this host (default: 1)",
     )
     args = parser.parse_args()
     return parser, args
@@ -271,7 +274,7 @@ def _resolve_memory_option(
         AcceleratedInference.from_preset(
             "low_vram" if args.accelerate == "low_vram" else "balanced"
         )
-        if (device.type == "cuda" and args.accelerate != "off")
+        if (is_accelerator_device(device) and args.accelerate != "off")
         else None
     )
     base_mem = resolve_memory_efficient(
@@ -529,8 +532,7 @@ def main() -> None:
             adaptive_stopping=rule,
             timestamps=source.timestamps,
         )
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
+        device_synchronize(device)
         loop_seconds = time.perf_counter() - started
         acc_cfg = getattr(model, "accelerated_inference", None)
         active_acc = acc_cfg.preset if acc_cfg is not None else "off"

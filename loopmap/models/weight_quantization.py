@@ -24,6 +24,13 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from loopmap.models._device import (
+    device_context,
+    device_supports_bf16,
+    is_rocm_device,
+    is_xpu_available,
+)
+
 from .accelerated.config import triton_is_usable
 from .layers.attention import LinearKMaskedBias
 
@@ -31,6 +38,8 @@ W8_WEIGHT_BUF = "_w8_weight"
 W8_SCALE_BUF = "_w8_scale"
 W8_BIAS_BF16_BUF = "_w8_bias_bf16"
 W8_BIAS_SIG_ATTR = "_w8_bias_sig"
+W8_BIAS_FP16_BUF = "_w8_bias_fp16"
+W8_BIAS_FP16_SIG_ATTR = "_w8_bias_fp16_sig"
 
 _QUANTIZABLE_LINEAR_TYPES = (nn.Linear, LinearKMaskedBias)
 
@@ -97,21 +106,31 @@ def _bias_signature(linear: nn.Linear) -> tuple[object, ...]:
 
 
 def _triton_supports_dequant(device: torch.device, dtype: torch.dtype) -> bool:
-    if (
-        device.type != "cuda"
-        or not torch.cuda.is_available()
-        or getattr(torch.version, "hip", None) is not None
-    ):
-        return False
-    idx = torch.cuda.current_device() if device.index is None else device.index
-    major, _ = torch.cuda.get_device_capability(idx)
-    if dtype == torch.bfloat16 and major < 8:
-        return False
-    if dtype == torch.float16 and major < 7:
-        return False
     if dtype not in (torch.bfloat16, torch.float16):
         return False
-    return triton_is_usable(device)
+    if device.type == "cuda":
+        if not torch.cuda.is_available():
+            return False
+        if is_rocm_device(device):
+            if dtype == torch.bfloat16 and not device_supports_bf16(device):
+                return False
+            return triton_is_usable(device)
+        idx = (
+            torch.cuda.current_device()
+            if device.index is None
+            else device.index
+        )
+        major, _ = torch.cuda.get_device_capability(idx)
+        if dtype == torch.bfloat16 and major < 8:
+            return False
+        if dtype == torch.float16 and major < 7:
+            return False
+        return triton_is_usable(device)
+    if device.type == "xpu" and is_xpu_available():
+        if dtype == torch.bfloat16 and not device_supports_bf16(device):
+            return False
+        return triton_is_usable(device)
+    return False
 
 
 def _dequantize_int8_rows(
@@ -125,7 +144,7 @@ def _dequantize_int8_rows(
     ):
         try:
             triton_mod, kernel = _get_triton_dequant_kernel()
-            with torch.cuda.device(w_q.device):
+            with device_context(w_q.device):
                 out = torch.empty(
                     (n_rows, k_cols), device=w_q.device, dtype=dtype
                 )
@@ -168,6 +187,9 @@ class W8A16Linear(nn.Linear):
         b_buf = self._buffers.get(W8_BIAS_BF16_BUF)
         if b_buf is not None and b_buf.dtype != torch.bfloat16:
             self._buffers[W8_BIAS_BF16_BUF] = b_buf.to(torch.bfloat16)
+        b16_buf = self._buffers.get(W8_BIAS_FP16_BUF)
+        if b16_buf is not None and b16_buf.dtype != torch.float16:
+            self._buffers[W8_BIAS_FP16_BUF] = b16_buf.to(torch.float16)
         return self
 
     def dequantize_weight(
@@ -205,6 +227,41 @@ class W8A16Linear(nn.Linear):
             return cached
         return cached[:out_rows]
 
+    def cached_bias(
+        self, dtype: torch.dtype, *, out_rows: int | None = None
+    ) -> Tensor | None:
+        """Return validated masked bias in ``dtype`` (or ``[:out_rows]``)."""
+        if self.bias is None:
+            return None
+        if dtype == torch.bfloat16:
+            return self.cached_bf16_bias(out_rows=out_rows)
+        if dtype == torch.float16:
+            sig = _bias_signature(self)
+            cached = self._buffers.get(W8_BIAS_FP16_BUF)
+            if (
+                cached is None
+                or getattr(self, W8_BIAS_FP16_SIG_ATTR, None) != sig
+                or cached.device != self._w8_weight.device
+            ):
+                bias = masked_linear_bias(self)
+                cached = (
+                    None
+                    if bias is None
+                    else bias.detach()
+                    .to(device=self._w8_weight.device, dtype=torch.float16)
+                    .contiguous()
+                )
+                self.register_buffer(W8_BIAS_FP16_BUF, cached, persistent=False)
+                setattr(self, W8_BIAS_FP16_SIG_ATTR, sig)
+            if cached is None or out_rows is None:
+                return cached
+            return cached[:out_rows]
+        bias = masked_linear_bias(self)
+        if bias is None:
+            return None
+        sliced = bias if out_rows is None else bias[:out_rows]
+        return sliced.to(dtype)
+
     def forward(self, input: Tensor) -> Tensor:
         dev_type = input.device.type
         if torch.is_autocast_enabled(dev_type):
@@ -215,11 +272,7 @@ class W8A16Linear(nn.Linear):
             )
         x = input.to(compute_dtype) if input.dtype != compute_dtype else input
         w = self.dequantize_weight(compute_dtype)
-        if compute_dtype == torch.bfloat16:
-            b = self.cached_bf16_bias()
-        else:
-            bias = masked_linear_bias(self)
-            b = None if bias is None else bias.to(compute_dtype)
+        b = self.cached_bias(compute_dtype)
         return F.linear(x, w, b)
 
     def _save_to_state_dict(
@@ -247,9 +300,14 @@ class W8A16Linear(nn.Linear):
     ) -> None:
         weight_key = prefix + "weight"
         if weight_key not in state_dict:
-            self._buffers.pop(W8_BIAS_BF16_BUF, None)
-            self.__dict__.pop(W8_BIAS_BF16_BUF, None)
+            for attr in (
+                W8_BIAS_BF16_BUF,
+                W8_BIAS_FP16_BUF,
+            ):
+                self._buffers.pop(attr, None)
+                self.__dict__.pop(attr, None)
             self.__dict__.pop(W8_BIAS_SIG_ATTR, None)
+            self.__dict__.pop(W8_BIAS_FP16_SIG_ATTR, None)
             saved_param = self._parameters.pop("weight", None)
             try:
                 super()._load_from_state_dict(
@@ -275,10 +333,16 @@ class W8A16Linear(nn.Linear):
                 if isinstance(self, LinearKMaskedBias)
                 else nn.Linear
             )
-        for attr in (W8_WEIGHT_BUF, W8_SCALE_BUF, W8_BIAS_BF16_BUF):
+        for attr in (
+            W8_WEIGHT_BUF,
+            W8_SCALE_BUF,
+            W8_BIAS_BF16_BUF,
+            W8_BIAS_FP16_BUF,
+        ):
             self._buffers.pop(attr, None)
             self.__dict__.pop(attr, None)
         self.__dict__.pop(W8_BIAS_SIG_ATTR, None)
+        self.__dict__.pop(W8_BIAS_FP16_SIG_ATTR, None)
         self.__class__ = orig_cls
         self.weight = nn.Parameter(fallback_weight)
         before_err_count = len(error_msgs)

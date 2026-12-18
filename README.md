@@ -72,7 +72,7 @@ micromamba activate loopmap
 python -m pip install .
 ```
 
-Add `.[demo]` for the Gradio app, or `.[dev,colmap-test]` for development and tests. See [docs/installation.md](docs/installation.md) for wheel installs, offline wheelhouses, CPU/local-asset options, and release checks.
+Add `.[demo]` for the Gradio app, `.[mlx]` for native Apple Silicon MLX inference on macOS, or `.[dev,colmap-test]` for development and tests. LoopMap supports accelerated inference across **NVIDIA CUDA** (SM70+), **AMD ROCm**, **Intel XPU**, **Apple Silicon** (`mps` and native `mlx`), and **CPU** — see [docs/installation.md](docs/installation.md) and [docs/api.md](docs/api.md#acceleration-memory-schedules-and-devices) for platform details, offline wheelhouses, and release checks.
 
 <a id="checkpoint"></a>
 ## Checkpoint
@@ -108,9 +108,9 @@ mapper = LoopMapper.from_pretrained("facebook/loopmap", device="cuda")
 images = load_images(sorted(Path("frames").glob("*.jpg")))
 
 # Adaptive stopping: the primary result is K_stop, the iteration where the
-# stopping rule fires. On single-GPU CUDA + Triton, accelerated inference and
-# chunked memory management are enabled automatically (accelerate="auto",
-# memory_efficient="auto").
+# stopping rule fires. Accelerated inference and chunked memory management are
+# enabled automatically on CUDA/ROCm, Intel XPU, and Apple Silicon MPS/MLX
+# (accelerate="auto", memory_efficient="auto").
 result = mapper.loop(images).primary
 result.camera_to_world, result.intrinsics
 result.depth, result.points
@@ -157,8 +157,9 @@ with ParallelLoopMapper.from_checkpoint("loopmap.safetensors", num_gpus=4) as sp
     result = sp.loop(images).primary
 ```
 
-All inference CLIs (`loopmap-infer`, `loopmap-demo`, `demo/demo_slam.py`, and `loopmap-benchmark-memory`) accept
-`--accelerate {auto,balanced,sparse,low_vram,off}`, `--memory-efficient {auto,on,offload,low_vram,off}`, and `--num-gpus P`.
+All inference CLIs (`loopmap-infer`, `loopmap-demo`, `demo/demo_slam.py`, and `loopmap-benchmark-memory`) auto-detect
+the best available accelerator (`cuda` / ROCm, `xpu`, `mps`, or `cpu`, plus `--device mlx` on Apple Silicon with `.[mlx]`)
+and accept `--accelerate {auto,balanced,sparse,low_vram,off}`, `--memory-efficient {auto,on,offload,low_vram,off}`, and `--num-gpus P`.
 Inside an existing `torchrun` process group, pass `sequence_parallel=True` to `LoopMapper.loop`.
 See [API](docs/api.md) and [model contracts](docs/model.md) for details.
 
@@ -184,8 +185,8 @@ With `accelerate="auto"` and `memory_efficient="auto"` (enabled by default on `L
 | Memory-efficient (`accelerate="off", memory_efficient="on"`) | 5.58 GiB / 0.68 s | 12.04 GiB / 11.8 s | 32.48 GiB / 216 s | 57.43 GiB / 835 s | 107.33 GiB / 3371 s |
 | Memory-efficient + offload (`accelerate="off", memory_efficient="offload"`) | 5.19 GiB / 1.86 s | 8.25 GiB / 23.7 s | 13.04 GiB / 279 s | 18.31 GiB / 968 s | 28.85 GiB / 3605 s |
 
-Peak GPU memory covers weights (**1.81 GiB** with default W8A16 trunk weight quantization, or 4.27 GiB under `Plain`) through decoded outputs and is independent of iteration count. On end-to-end keyframe SLAM sequences on a single NVIDIA H100 (96 GB), the default `balanced` schedule delivers a **4.5× mean (2.7× median)** speedup over dense LoopMap with negligible accuracy change (`-0.39` ATE AUC@5cm points across 226 sequences) and completes long trajectories on 1 GPU that otherwise require multi-GPU sequence parallelism.
-See [docs/benchmarks.md](docs/benchmarks.md) for the full 1–2,000-frame tables, accuracy retention details, and `loopmap-benchmark-memory` reproduction commands.
+Peak GPU memory covers weights (**1.81 GiB** with default W8A16 trunk weight quantization, or 4.27 GiB under `Plain`) through decoded outputs and is independent of iteration count. On end-to-end keyframe SLAM sequences on a single NVIDIA H100 (96 GB), the default `balanced` schedule delivers a **4.5× mean (2.7× median)** speedup over dense LoopMap with negligible accuracy change (`-0.39` ATE AUC@5cm points across 226 sequences) and completes long trajectories on 1 GPU that otherwise require multi-GPU sequence parallelism. The same accelerated Triton path runs natively on AMD ROCm GPUs (e.g., **0.4 s / 2.7 s / 19.5 s** for 16 / 100 / 500 frames on AMD Instinct MI350X), while Apple Silicon (`mps` / `mlx`) and non-Triton devices use the portable ASAP3R PyTorch or MLX backends.
+See [docs/benchmarks.md](docs/benchmarks.md) for the full 1–2,000-frame tables, cross-platform measurements, accuracy retention details, and `loopmap-benchmark-memory` reproduction commands.
 
 ---
 

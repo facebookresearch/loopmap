@@ -32,6 +32,7 @@ from loopmap.cli._arguments import (
     validate_num_gpus,
 )
 from loopmap.inference import LoopMapper, load_images
+from loopmap.models._device import default_device
 from loopmap.sequence_parallel import ParallelLoopMapper
 from loopmap.utils.export import point_cloud, write_ply
 
@@ -108,14 +109,12 @@ def main() -> None:
         default="strict",
         help="strict rejects mixed aspect ratios; stretch resizes to view 0",
     )
-    parser.add_argument(
-        "--device", default="cuda" if torch.cuda.is_available() else "cpu"
-    )
+    parser.add_argument("--device", default=default_device())
     parser.add_argument(
         "--num-gpus",
         type=positive_int,
         default=1,
-        help="sequence-parallel CUDA GPUs on this host (default: 1)",
+        help="sequence-parallel GPUs on this host (default: 1)",
     )
     add_schedule_arguments(parser)
     args = parser.parse_args()
@@ -172,6 +171,7 @@ def main() -> None:
                     ParallelLoopMapper.from_checkpoint(
                         args.checkpoint,
                         num_gpus=args.num_gpus,
+                        device_type=torch.device(args.device).type,
                         accelerate=args.accelerate,
                         memory_efficient=mem_opt,
                     )

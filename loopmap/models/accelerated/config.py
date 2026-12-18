@@ -11,15 +11,27 @@ from __future__ import annotations
 import importlib.util
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from functools import lru_cache
 from typing import Any, Literal
 
 import torch
 from torch import nn
 
+from loopmap.models._device import (
+    device_compute_dtype,
+    device_context,
+    device_supports_bf16,
+    is_accelerator_device,
+    is_nvidia_cuda_device,
+    is_rocm_device,
+    is_xpu_available,
+)
+
 AcceleratePreset = Literal["auto", "balanced", "sparse", "low_vram", "off"]
 ActivePreset = Literal["balanced", "sparse", "low_vram"]
+AccelerateBackend = Literal["auto", "triton", "pytorch"]
+ResolvedBackend = Literal["triton", "pytorch"]
 
 ACCELERATE_PRESETS: tuple[AcceleratePreset, ...] = (
     "auto",
@@ -27,6 +39,11 @@ ACCELERATE_PRESETS: tuple[AcceleratePreset, ...] = (
     "sparse",
     "low_vram",
     "off",
+)
+ACCELERATE_BACKENDS: tuple[AccelerateBackend, ...] = (
+    "auto",
+    "triton",
+    "pytorch",
 )
 
 
@@ -36,8 +53,8 @@ def triton_is_available() -> bool:
 
 
 @lru_cache(maxsize=16)
-def _probe_triton_cuda_index(device_index: int) -> bool:
-    """Verify Triton can compile and launch a minimal kernel on ``cuda:idx``."""
+def _probe_triton_device(device_type: str, device_index: int) -> bool:
+    """Verify Triton can compile and launch a minimal kernel on ``device``."""
     try:
         import triton
         import triton.language as tl
@@ -46,10 +63,9 @@ def _probe_triton_cuda_index(device_index: int) -> bool:
         def _probe_kernel(OUT):
             tl.store(OUT, 1)
 
-        with torch.cuda.device(device_index):
-            probe = torch.zeros(
-                1, device=f"cuda:{device_index}", dtype=torch.int32
-            )
+        dev = torch.device(device_type, device_index)
+        with device_context(dev):
+            probe = torch.zeros(1, device=dev, dtype=torch.int32)
             _probe_kernel[(1,)](probe)
         return True
     except Exception:
@@ -60,21 +76,30 @@ def triton_is_usable(device: torch.device | None = None) -> bool:
     """Return whether Triton is installed and launchable on ``device``."""
     if not triton_is_available():
         return False
-    if device is None or device.type != "cuda" or not torch.cuda.is_available():
+    if device is None:
         return True
-    idx = torch.cuda.current_device() if device.index is None else device.index
-    return _probe_triton_cuda_index(int(idx))
+    if device.type == "cuda":
+        if not torch.cuda.is_available():
+            return False
+        idx = (
+            torch.cuda.current_device()
+            if device.index is None
+            else device.index
+        )
+        return _probe_triton_device("cuda", int(idx))
+    if device.type == "xpu":
+        if not is_xpu_available():
+            return False
+        idx = (
+            torch.xpu.current_device() if device.index is None else device.index
+        )
+        return _probe_triton_device("xpu", int(idx))
+    return False
 
 
 def device_supports_bf16_autocast(device: torch.device | None) -> bool:
-    """Return whether ``device`` natively supports CUDA BF16 autocast."""
-    if device is None or device.type != "cuda" or not torch.cuda.is_available():
-        return False
-    if getattr(torch.version, "hip", None) is not None:
-        return bool(torch.cuda.is_bf16_supported())
-    idx = torch.cuda.current_device() if device.index is None else device.index
-    major, _ = torch.cuda.get_device_capability(idx)
-    return major >= 8
+    """Return whether ``device`` natively supports BF16 autocast."""
+    return device_supports_bf16(device)
 
 
 def _is_power_of_two(value: int) -> bool:
@@ -94,13 +119,30 @@ def _cuda_device_capability_and_name(
 
 def cuda_supports_native_bf16(device: torch.device | None) -> bool:
     """Return whether ``device`` is an SM80+ NVIDIA CUDA GPU supporting BF16."""
-    if getattr(torch.version, "hip", None) is not None:
+    if not is_nvidia_cuda_device(device):
         return False
     info = _cuda_device_capability_and_name(device)
     if info is None:
         return False
     (major, _minor), _name = info
     return major >= 8
+
+
+def _device_supports_triton_backend(device: torch.device | None) -> bool:
+    """Return whether ``device`` can execute the Triton acceleration kernels."""
+    if device is None:
+        return False
+    if device.type == "cuda":
+        if not torch.cuda.is_available():
+            return False
+        if is_rocm_device(device):
+            return device_compute_dtype(device) is not None
+        # NVIDIA SM70+ (FP16 on SM70/75, BF16 on SM80+).
+        info = _cuda_device_capability_and_name(device)
+        return info is not None and info[0][0] >= 7
+    if device.type == "xpu":
+        return is_xpu_available() and device_compute_dtype(device) is not None
+    return False
 
 
 def _model_dimension_issue(model: nn.Module) -> str | None:
@@ -129,16 +171,30 @@ def _model_dimension_issue(model: nn.Module) -> str | None:
     return None
 
 
+def _model_basic_issue(model: nn.Module) -> str | None:
+    """Validate minimum model attributes needed by the PyTorch backend."""
+    embed_dim = getattr(model, "embed_dim", None)
+    aggregator = getattr(model, "aggregator", None)
+    if not isinstance(embed_dim, int) or embed_dim <= 0 or aggregator is None:
+        return "model does not expose positive integer embed_dim and aggregator"
+    blocks = getattr(aggregator, "inter_frame_blocks", ())
+    if not blocks:
+        return "model aggregator has no inter_frame_blocks"
+    for blk in blocks:
+        num_heads = getattr(blk.attn, "num_heads", 0)
+        if num_heads <= 0 or embed_dim % num_heads != 0:
+            return (
+                f"invalid attention num_heads={num_heads} "
+                f"for embed_dim={embed_dim}"
+            )
+    return None
+
+
 def model_supports_accelerated_kernels(
     model: nn.Module, device: torch.device | None = None
 ) -> bool:
     """Check whether ``model`` and ``device`` support the Triton kernels."""
-    if (
-        device is not None
-        and device.type == "cuda"
-        and torch.cuda.is_available()
-        and not cuda_supports_native_bf16(device)
-    ):
+    if device is not None and not _device_supports_triton_backend(device):
         return False
     return _model_dimension_issue(model) is None
 
@@ -167,9 +223,15 @@ def encoder_supports_fused_kernels(image_encoder: nn.Module) -> bool:
     return True
 
 
+def encoder_supports_pytorch_fast_path(image_encoder: nn.Module) -> bool:
+    """Check whether ``image_encoder`` exposes ViT blocks for fast execution."""
+    vit = getattr(image_encoder, "patch_embed", None)
+    return vit is not None and bool(getattr(vit, "blocks", ()))
+
+
 @dataclass(frozen=True)
 class AcceleratedInference:
-    """Fused Triton kernels and ASAP3R-style hybrid sparse global attention.
+    """Fused kernels and ASAP3R-style hybrid sparse global attention.
 
     Global cross-view blocks run dense attention up to ``dense_token_threshold``
     tokens across all views, and cluster-guided importance-sampled attention
@@ -189,11 +251,14 @@ class AcceleratedInference:
             when running sampled global attention.
         warm_start_kmeans: Reuse previous refinement pass query centroids on
             passes ``>= 2`` with fewer Lloyd iterations (``4 -> 2 -> 1``).
-        fused_encoder: Run the DINOv3 ViT-L image encoder with fused Triton
-            LayerNorm, RoPE, and MLP kernels.
-        precache_bf16_weights: Cache contiguous BF16 copies of linear weights
-            for inference (defaults to ``False`` in the ``"low_vram"`` preset).
+        fused_encoder: Run the DINOv3 ViT-L image encoder with fused blocks.
+        precache_bf16_weights: Cache contiguous compute-dtype copies of linear
+            weights for inference (defaults to ``False`` in ``"low_vram"``).
         seed: Base random seed for reproducible per-layer key sampling.
+        backend: Execution backend (``"auto"``, ``"triton"``, or ``"pytorch"``).
+            ``"auto"`` picks ``"triton"`` on CUDA (NVIDIA SM70+ / AMD ROCm) and
+            Intel XPU when Triton is usable, and ``"pytorch"`` on Apple Silicon
+            MPS, CPU, or accelerators without Triton.
     """
 
     preset: ActivePreset = "balanced"
@@ -204,12 +269,18 @@ class AcceleratedInference:
     fused_encoder: bool = True
     precache_bf16_weights: bool = True
     seed: int = 31
+    backend: AccelerateBackend = "auto"
 
     def __post_init__(self) -> None:
         if self.preset not in ("balanced", "sparse", "low_vram"):
             raise ValueError(
                 "accelerate.preset must be 'balanced', 'sparse', or "
                 f"'low_vram', got {self.preset!r}."
+            )
+        if self.backend not in ACCELERATE_BACKENDS:
+            raise ValueError(
+                "accelerate.backend must be one of "
+                f"{list(ACCELERATE_BACKENDS)}, got {self.backend!r}."
             )
         if (
             isinstance(self.budget, bool)
@@ -318,6 +389,29 @@ AccelerateOptions = (
 )
 
 
+def select_accelerated_backend(
+    config: AcceleratedInference,
+    *,
+    model: nn.Module | None,
+    device: torch.device,
+) -> ResolvedBackend:
+    """Resolve ``config.backend`` to ``"triton"`` or ``"pytorch"``."""
+    if config.backend == "pytorch":
+        return "pytorch"
+    can_triton = (
+        _device_supports_triton_backend(device)
+        and triton_is_usable(device)
+        and (model is None or _model_dimension_issue(model) is None)
+    )
+    if config.backend == "triton":
+        if not can_triton:
+            raise RuntimeError(
+                f"accelerate backend='triton' is not supported on {device!r}."
+            )
+        return "triton"
+    return "triton" if can_triton else "pytorch"
+
+
 def resolve_accelerated(
     options: AccelerateOptions,
     *,
@@ -325,18 +419,31 @@ def resolve_accelerated(
     device: torch.device,
     sequence_parallel: bool = False,
 ) -> AcceleratedInference | None:
-    """Resolve user-facing ``accelerate`` options for ``model``."""
+    """Resolve user-facing ``accelerate`` options for ``model``/``device``."""
     if options is False or options == "off":
         return None
     if options == "auto":
-        if (
-            device.type != "cuda"
-            or not torch.cuda.is_available()
-            or not model_supports_accelerated_kernels(model, device)
-            or not triton_is_usable(device)
-        ):
+        if not is_accelerator_device(device):
             return None
-        return AcceleratedInference.from_preset("balanced")
+        if device.type == "cuda" and not torch.cuda.is_available():
+            return None
+        if device.type == "xpu" and not is_xpu_available():
+            return None
+        if (
+            _device_supports_triton_backend(device)
+            and triton_is_usable(device)
+            and _model_dimension_issue(model) is None
+        ):
+            return replace(
+                AcceleratedInference.from_preset("balanced"),  # type: ignore[arg-type]
+                backend="triton",
+            )
+        if _model_basic_issue(model) is not None:
+            return None
+        return replace(
+            AcceleratedInference.from_preset("balanced"),  # type: ignore[arg-type]
+            backend="pytorch",
+        )
 
     if isinstance(options, AcceleratedInference):
         resolved = options
@@ -355,46 +462,64 @@ def resolve_accelerated(
     if resolved is None:
         return None
     preset_label = f"accelerate={resolved.preset!r}"
-    if device.type != "cuda" or not torch.cuda.is_available():
-        reason = (
-            f"device is {str(device)!r}"
-            if device.type != "cuda"
-            else "no CUDA GPU is available"
-        )
+
+    if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError(
-            f"{preset_label} requires a CUDA GPU, but {reason}. "
-            "Use accelerate='auto' or accelerate='off' (CLI: --accelerate off)."
-        )
-    if not cuda_supports_native_bf16(device):
-        info = _cuda_device_capability_and_name(device)
-        if getattr(torch.version, "hip", None) is not None:
-            gpu_desc = "an AMD ROCm HIP device"
-        elif info is not None:
-            (maj, minr), gname = info
-            gpu_desc = f"{gname!r} (compute capability {maj}.{minr})"
-        else:
-            gpu_desc = str(device)
-        raise ValueError(
-            f"{preset_label} requires an NVIDIA Ampere (SM 8.0+) or newer GPU "
-            f"with native BF16 Tensor Cores, but {device} is {gpu_desc}. "
-            "Use accelerate='auto' or accelerate='off' (CLI: --accelerate off) "
-            "to run standard PyTorch with memory_efficient chunking and W8A16 "
-            "weight quantization."
-        )
-    if not triton_is_usable(device):
-        raise RuntimeError(
-            f"{preset_label} requires a working Triton toolchain on {device}, "
-            "but Triton is missing or could not compile/launch on this "
-            "driver/environment. Install compatible Triton or use "
-            "accelerate='auto' / accelerate='off' (CLI: --accelerate off); "
-            "memory_efficient='auto' still chunks activations and quantizes "
-            "weights via PyTorch."
-        )
-    dim_issue = _model_dimension_issue(model)
-    if dim_issue is not None:
-        raise ValueError(
-            f"{preset_label} does not support this model architecture "
-            f"({dim_issue}). Use accelerate='auto' or accelerate='off' "
+            f"{preset_label} requested device {str(device)!r}, but no CUDA "
+            "GPU is available. Use accelerate='auto' or accelerate='off' "
             "(CLI: --accelerate off)."
         )
+    if device.type == "xpu" and not is_xpu_available():
+        raise RuntimeError(
+            f"{preset_label} requested device {str(device)!r}, but no Intel "
+            "XPU GPU is available."
+        )
+
+    basic_issue = _model_basic_issue(model)
+    if basic_issue is not None:
+        raise ValueError(
+            f"{preset_label} does not support this model architecture "
+            f"({basic_issue}). Use accelerate='auto' or accelerate='off' "
+            "(CLI: --accelerate off)."
+        )
+
+    if resolved.backend == "triton":
+        if not _device_supports_triton_backend(device):
+            if device.type == "cuda":
+                info = _cuda_device_capability_and_name(device)
+                gpu_desc = (
+                    f"{info[1]!r} (compute capability "
+                    f"{info[0][0]}.{info[0][1]})"
+                    if info is not None
+                    else str(device)
+                )
+                raise ValueError(
+                    f"{preset_label} with backend='triton' requires an SM 7.0+ "
+                    f"CUDA, ROCm, or XPU GPU, but {device} is {gpu_desc}. "
+                    "Use backend='pytorch' or accelerate='auto'."
+                )
+            raise RuntimeError(
+                f"{preset_label} with backend='triton' requires a CUDA, ROCm, "
+                f"or XPU GPU, but device is {str(device)!r}. "
+                "Use backend='pytorch' or accelerate='auto'."
+            )
+        if not triton_is_usable(device):
+            raise RuntimeError(
+                f"{preset_label} with backend='triton' requires a working "
+                f"Triton toolchain on {device}, but Triton is missing or "
+                "could not compile/launch. Use backend='pytorch' or "
+                "accelerate='auto'."
+            )
+        dim_issue = _model_dimension_issue(model)
+        if dim_issue is not None:
+            raise ValueError(
+                f"{preset_label} with backend='triton' does not support this "
+                f"model architecture ({dim_issue}). Use backend='pytorch' or "
+                "accelerate='off' (CLI: --accelerate off)."
+            )
+        return resolved
+
+    chosen = select_accelerated_backend(resolved, model=model, device=device)
+    if resolved.backend == "auto":
+        return replace(resolved, backend=chosen)
     return resolved

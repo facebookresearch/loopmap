@@ -6,6 +6,8 @@
 
 import torch
 
+from loopmap.models._device import device_supports_fp64
+
 
 def position_grid_to_embed(
     pos_grid: torch.Tensor, embed_dim: int, omega_0: float = 100
@@ -58,7 +60,7 @@ def make_sincos_pos_embed(
     device = pos.device
     omega = torch.arange(
         embed_dim // 2,
-        dtype=torch.float32 if device.type == "mps" else torch.double,
+        dtype=torch.double if device_supports_fp64(device) else torch.float32,
         device=device,
     )
     omega /= embed_dim / 2.0

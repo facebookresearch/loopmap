@@ -37,10 +37,8 @@ from safetensors import SafetensorError
 from safetensors.torch import load_file
 from torch import nn
 
-from .accelerated.config import (
-    AcceleratedInference,
-    device_supports_bf16_autocast,
-)
+from ._device import device_compute_dtype
+from .accelerated.config import AcceleratedInference
 from .accelerated.schedule import (
     AcceleratedSession,
     encode_images_accelerated,
@@ -606,10 +604,11 @@ class LoopMap(nn.Module):
                     original_tokens.float(), latent_state.float()
                 )
 
+        autocast_dtype = device_compute_dtype(images.device)
         with torch.autocast(
             device_type=images.device.type,
-            dtype=torch.bfloat16,
-            enabled=device_supports_bf16_autocast(images.device),
+            dtype=autocast_dtype or torch.bfloat16,
+            enabled=autocast_dtype is not None,
             cache_enabled=False,
         ):
             outputs = self.aggregator(aggregator_input, patch_grid_hw)

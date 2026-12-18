@@ -44,13 +44,21 @@ from loopmap.inference import (
     _stopping_config,
     _validate_images,
 )
+from loopmap.models._device import (
+    device_context,
+    device_count,
+    device_is_available,
+    distributed_backend_for_device,
+    is_xpu_available,
+    set_device,
+)
 from loopmap.models.accelerated import (
     AcceleratedInference,
     AccelerateOptions,
     resolve_accelerated,
 )
 from loopmap.models.accelerated.config import (
-    cuda_supports_native_bf16,
+    _device_supports_triton_backend,
     triton_is_usable,
 )
 from loopmap.models.adaptive_stopping import (
@@ -107,10 +115,12 @@ def _run_worker(spec_path: Path) -> None:
     rank = int(spec["rank"])
     world_size = int(spec["world_size"])
     ready_file = Path(spec["ready_file"])
-    torch.backends.cuda.matmul.allow_tf32 = bool(spec["tf32"][0])
-    torch.backends.cudnn.allow_tf32 = bool(spec["tf32"][1])
-    device = torch.device("cuda", rank)
-    torch.cuda.set_device(device)
+    device_type = str(spec.get("device_type", "cuda"))
+    if device_type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = bool(spec["tf32"][0])
+        torch.backends.cudnn.allow_tf32 = bool(spec["tf32"][1])
+    device = torch.device(device_type, rank)
+    set_device(device)
     mapper = LoopMapper.from_checkpoint(
         spec["checkpoint"],
         device=device,
@@ -134,14 +144,14 @@ def _run_worker(spec_path: Path) -> None:
     mapper.model.memory_efficient_inference = resolved_mem
     ready_file.write_text("ok", encoding="utf-8")
     dist.init_process_group(
-        backend="nccl",
+        backend=distributed_backend_for_device(device_type),
         init_method=spec["init_method"],
         rank=rank,
         world_size=world_size,
         timeout=datetime.timedelta(seconds=int(spec["timeout_s"])),
     )
     try:
-        with torch.cuda.device(device):
+        with device_context(device):
             while True:
                 payload: list[Any] = [None]
                 dist.broadcast_object_list(payload, src=0, device=device)
@@ -150,9 +160,10 @@ def _run_worker(spec_path: Path) -> None:
                     break
                 if command != _CMD_LOOP:
                     raise RuntimeError(f"Unknown worker command: {command!r}")
-                tf32 = args["tf32"]
-                torch.backends.cuda.matmul.allow_tf32 = bool(tf32[0])
-                torch.backends.cudnn.allow_tf32 = bool(tf32[1])
+                if device_type == "cuda":
+                    tf32 = args["tf32"]
+                    torch.backends.cuda.matmul.allow_tf32 = bool(tf32[0])
+                    torch.backends.cudnn.allow_tf32 = bool(tf32[1])
                 num_views, height, width, dtype = args["shape_dtype"]
                 view_counts = split_views(num_views, world_size)
                 local_images = torch.empty(
@@ -210,6 +221,7 @@ class ParallelLoopMapper:
         checkpoint: str | Path,
         *,
         num_gpus: int,
+        device_type: str | None = None,
         accelerate: AccelerateOptions = "auto",
         memory_efficient: MemoryOptions = "auto",
         model_config: Mapping[str, Any] | None = None,
@@ -219,12 +231,27 @@ class ParallelLoopMapper:
         if num_gpus < 2:
             raise ValueError("num_gpus must be at least 2.")
         timeout_s = positive_int(timeout_s, "timeout_s")
-        if not torch.cuda.is_available():
-            raise RuntimeError("ParallelLoopMapper requires CUDA GPUs.")
-        available = torch.cuda.device_count()
-        if available < num_gpus:
+        if device_type is None:
+            if torch.cuda.is_available():
+                device_type = "cuda"
+            elif is_xpu_available():
+                device_type = "xpu"
+            else:
+                device_type = "cuda"
+        device_type = device_type.split(":", 1)[0].strip().lower()
+        if device_type not in ("cuda", "xpu"):
             raise ValueError(
-                f"requested num_gpus={num_gpus}, but only {available} CUDA "
+                f"ParallelLoopMapper requires 'cuda' or 'xpu' devices, "
+                f"got {device_type!r}."
+            )
+        if not device_is_available(device_type):
+            label = "CUDA" if device_type == "cuda" else "Intel XPU"
+            raise RuntimeError(f"ParallelLoopMapper requires {label} GPUs.")
+        available = device_count(device_type)
+        if available < num_gpus:
+            label = "CUDA" if device_type == "cuda" else "XPU"
+            raise ValueError(
+                f"requested num_gpus={num_gpus}, but only {available} {label} "
                 "device(s) are visible."
             )
         if dist.is_initialized():
@@ -238,22 +265,26 @@ class ParallelLoopMapper:
             )
 
         self.num_gpus = num_gpus
-        self.device = torch.device("cuda", 0)
+        self.device_type = device_type
+        self.device = torch.device(device_type, 0)
         eff_me_opt: MemoryOptions = (
             "auto" if memory_efficient is None else memory_efficient
         )
         # Validate schedule options across all target GPUs before spawning
-        # worker processes, and resolve "auto" acceleration to what every rank
-        # supports on heterogeneous hosts.
+        # worker processes, and resolve "auto" acceleration to a backend every
+        # rank supports on heterogeneous hosts.
         eff_acc_opt: AccelerateOptions = accelerate
         if accelerate == "auto":
-            all_support_acc = all(
-                cuda_supports_native_bf16(torch.device("cuda", r))
-                and triton_is_usable(torch.device("cuda", r))
+            all_triton = all(
+                _device_supports_triton_backend(torch.device(device_type, r))
+                and triton_is_usable(torch.device(device_type, r))
                 for r in range(num_gpus)
             )
-            if not all_support_acc:
-                eff_acc_opt = "off"
+            if not all_triton:
+                eff_acc_opt = dataclasses.replace(
+                    AcceleratedInference.from_preset("balanced"),  # type: ignore[arg-type]
+                    backend="pytorch",
+                )
         else:
             from types import SimpleNamespace
 
@@ -269,7 +300,7 @@ class ParallelLoopMapper:
                 resolve_accelerated(
                     accelerate,
                     model=probe_model,  # type: ignore[arg-type]
-                    device=torch.device("cuda", r),
+                    device=torch.device(device_type, r),
                     sequence_parallel=True,
                 )
         pre_mem = resolve_memory_efficient(
@@ -293,10 +324,14 @@ class ParallelLoopMapper:
 
         port = _find_free_port()
         init_method = f"tcp://127.0.0.1:{port}"
-        tf32 = [
-            bool(torch.backends.cuda.matmul.allow_tf32),
-            bool(torch.backends.cudnn.allow_tf32),
-        ]
+        tf32 = (
+            [
+                bool(torch.backends.cuda.matmul.allow_tf32),
+                bool(torch.backends.cudnn.allow_tf32),
+            ]
+            if device_type == "cuda"
+            else [False, False]
+        )
         checkpoint_str = str(Path(checkpoint).expanduser())
         config_dict = None if model_config is None else dict(model_config)
         acc_serialized = _serialize_option(eff_acc_opt)
@@ -321,6 +356,7 @@ class ParallelLoopMapper:
                     {
                         "rank": rank,
                         "world_size": num_gpus,
+                        "device_type": device_type,
                         "init_method": init_method,
                         "timeout_s": timeout_s,
                         "checkpoint": checkpoint_str,
@@ -346,7 +382,7 @@ class ParallelLoopMapper:
             self._workers.append(worker)
 
         try:
-            torch.cuda.set_device(self.device)
+            set_device(self.device)
             self._mapper = LoopMapper.from_checkpoint(
                 checkpoint_str,
                 device=self.device,
@@ -384,7 +420,7 @@ class ParallelLoopMapper:
                     )
                 time.sleep(0.1)
             dist.init_process_group(
-                backend="nccl",
+                backend=distributed_backend_for_device(device_type),
                 init_method=init_method,
                 rank=0,
                 world_size=num_gpus,
@@ -402,6 +438,7 @@ class ParallelLoopMapper:
         checkpoint: str | Path,
         *,
         num_gpus: int,
+        device_type: str | None = None,
         accelerate: AccelerateOptions = "auto",
         memory_efficient: MemoryOptions = "auto",
         model_config: Mapping[str, Any] | None = None,
@@ -410,6 +447,7 @@ class ParallelLoopMapper:
         return cls(
             checkpoint,
             num_gpus=num_gpus,
+            device_type=device_type,
             accelerate=accelerate,
             memory_efficient=memory_efficient,
             model_config=model_config,
@@ -422,6 +460,7 @@ class ParallelLoopMapper:
         pretrained_model_name_or_path: str | Path = DEFAULT_HUB_REPO_ID,
         *,
         num_gpus: int,
+        device_type: str | None = None,
         accelerate: AccelerateOptions = "auto",
         memory_efficient: MemoryOptions = "auto",
         filename: str = DEFAULT_CHECKPOINT_FILENAME,
@@ -449,6 +488,7 @@ class ParallelLoopMapper:
         return cls(
             checkpoint_path,
             num_gpus=num_gpus,
+            device_type=device_type,
             accelerate=accelerate,
             memory_efficient=memory_efficient,
             model_config=merged_config or None,
@@ -554,7 +594,7 @@ class ParallelLoopMapper:
                         resolve_accelerated(
                             eff_acc_opt,
                             model=self._mapper.model,
-                            device=torch.device("cuda", r),
+                            device=torch.device(self.device_type, r),
                             sequence_parallel=True,
                         )
                 eff_me_opt = (
@@ -608,7 +648,7 @@ class ParallelLoopMapper:
             prev_acc = self._mapper.model.accelerated_inference
             prev_me = self._mapper.model.memory_efficient_inference
             try:
-                with torch.cuda.device(self.device):
+                with device_context(self.device):
                     args = {
                         "shape_dtype": (
                             num_views,
@@ -620,10 +660,14 @@ class ParallelLoopMapper:
                         "decode_steps": decode,
                         "accelerated": active_acc,
                         "memory_efficient": active_me,
-                        "tf32": [
-                            bool(torch.backends.cuda.matmul.allow_tf32),
-                            bool(torch.backends.cudnn.allow_tf32),
-                        ],
+                        "tf32": (
+                            [
+                                bool(torch.backends.cuda.matmul.allow_tf32),
+                                bool(torch.backends.cudnn.allow_tf32),
+                            ]
+                            if self.device_type == "cuda"
+                            else [False, False]
+                        ),
                     }
                     dist.broadcast_object_list(
                         [(_CMD_LOOP, args)], src=0, device=self.device
@@ -689,7 +733,7 @@ class ParallelLoopMapper:
                     )
                 for worker in self._workers:
                     if worker.poll() is None:
-                        with suppress(TimeoutError):
+                        with suppress(TimeoutError, subprocess.TimeoutExpired):
                             worker.wait(timeout=5)
                 with suppress(Exception):
                     dist.destroy_process_group()

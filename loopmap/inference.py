@@ -39,6 +39,7 @@ import torch
 from torch import Tensor
 
 from loopmap.models import LoopMap
+from loopmap.models._device import is_accelerator_device
 from loopmap.models.accelerated import (
     AcceleratedInference,
     AccelerateOptions,
@@ -245,9 +246,10 @@ def decode_cameras_and_points(
             extrinsics.reshape(-1, 3, 4)
         ).reshape(batch, views, 4, 4)[..., :3, :]
         if relative_to_first_view:
-            camera_to_world = (
-                torch.linalg.inv(camera_to_world[:, :1]) @ camera_to_world
-            )
+            inv_first = closed_form_inverse_se3(
+                camera_to_world[:, 0, :3, :]
+            ).unsqueeze(1)
+            camera_to_world = inv_first @ camera_to_world
         camera_points = pixel_rays(
             intrinsics, height, width
         ) * depth.float().unsqueeze(-1)
@@ -390,7 +392,7 @@ class LoopMapper:
         if (
             resolved_mem is not None
             and resolved_mem.quantize_weights
-            and self.device.type == "cuda"
+            and is_accelerator_device(self.device)
         ):
             ensure_w8a16_trunk_weights(self.model, target_device=self.device)
         self.model = self.model.to(self.device)
@@ -477,6 +479,20 @@ class LoopMapper:
         memory_efficient: MemoryOptions = "auto",
         model_config: Mapping[str, Any] | None = None,
     ) -> LoopMapper:
+        if isinstance(device, str) and device.strip().lower() == "mlx":
+            try:
+                from loopmap.mlx import MLXLoopMapper
+            except ImportError as error:
+                raise ImportError(
+                    "device='mlx' requires Apple Silicon MLX "
+                    "(`python -m pip install 'loopmap[mlx]'`)."
+                ) from error
+            return MLXLoopMapper.from_checkpoint(  # type: ignore[return-value]
+                checkpoint,
+                accelerate=accelerate,
+                memory_efficient=memory_efficient,
+                model_config=model_config,
+            )
         return cls(
             LoopMap.from_checkpoint(checkpoint, model_config=model_config),
             device,
@@ -500,6 +516,25 @@ class LoopMapper:
         model_config: Mapping[str, Any] | None = None,
     ) -> LoopMapper:
         """Load a LoopMapper from Hugging Face Hub or a local path."""
+        if isinstance(device, str) and device.strip().lower() == "mlx":
+            try:
+                from loopmap.mlx import MLXLoopMapper
+            except ImportError as error:
+                raise ImportError(
+                    "device='mlx' requires Apple Silicon MLX "
+                    "(`python -m pip install 'loopmap[mlx]'`)."
+                ) from error
+            return MLXLoopMapper.from_pretrained(  # type: ignore[return-value]
+                pretrained_model_name_or_path,
+                accelerate=accelerate,
+                memory_efficient=memory_efficient,
+                filename=filename,
+                revision=revision,
+                cache_dir=cache_dir,
+                token=token,
+                local_files_only=local_files_only,
+                model_config=model_config,
+            )
         return cls(
             LoopMap.from_pretrained(
                 pretrained_model_name_or_path,
@@ -617,7 +652,7 @@ class LoopMapper:
             isinstance(memory_efficient, Mapping)
             and explicit_qw is True
             and not model_is_w8
-            and self.device.type == "cuda"
+            and is_accelerator_device(self.device)
         ):
             raise ValueError(
                 "Cannot quantize trunk weights to W8A16 in a per-call "
@@ -647,7 +682,7 @@ class LoopMapper:
                             "to be enabled."
                         )
                     active_mem = (
-                        default_memory_for_accelerated(active_acc)
+                        default_memory_for_accelerated(active_acc, self.device)
                         if active_acc is not None
                         else MemoryEfficientInference.from_preset("on")
                     )
@@ -726,7 +761,7 @@ class LoopMapper:
                     if self.model.memory_efficient_inference is None:
                         self.model.memory_efficient_inference = (
                             default_memory_for_accelerated(
-                                self.model.accelerated_inference
+                                self.model.accelerated_inference, self.device
                             )
                             if self.model.accelerated_inference is not None
                             else MemoryEfficientInference()

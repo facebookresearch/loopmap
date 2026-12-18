@@ -9,7 +9,7 @@
 import torch
 import torch.nn as nn
 
-from loopmap.models.accelerated.config import device_supports_bf16_autocast
+from loopmap.models._device import device_compute_dtype
 
 from .vision_transformer import DinoVisionTransformer
 
@@ -75,10 +75,11 @@ class ImageEncoder(nn.Module):
         normalized = normalized.reshape(
             batch_size * num_frames, num_channels, height, width
         )
+        autocast_dtype = device_compute_dtype(images.device)
         with torch.autocast(
             device_type=images.device.type,
-            dtype=torch.bfloat16,
-            enabled=device_supports_bf16_autocast(images.device),
+            dtype=autocast_dtype or torch.bfloat16,
+            enabled=autocast_dtype is not None,
             cache_enabled=False,
         ):
             patch_tokens = self.patch_embed(normalized)

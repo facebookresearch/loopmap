@@ -4,7 +4,7 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Execution schedule for accelerated LoopMap inference (1 or P GPUs)."""
+"""Execution schedule for accelerated LoopMap inference (1 or P devices)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,13 @@ from dataclasses import dataclass, field
 import torch
 from torch import Tensor, nn
 
+from loopmap.models._device import (
+    device_compute_dtype,
+    device_context,
+    device_free_memory_bytes,
+    is_unified_memory_device,
+    normalize_device,
+)
 from loopmap.models.memory_efficient_inference import (
     DEFAULT_OFFLOAD_ABOVE_PATCHES,
     LOW_VRAM_CHUNK_TOKENS,
@@ -26,7 +33,12 @@ from loopmap.models.memory_efficient_inference import (
 from loopmap.models.sequence_parallel_inference import SequenceParallelInference
 from loopmap.models.weight_quantization import has_w8a16_weights
 
-from .config import AcceleratedInference, encoder_supports_fused_kernels
+from .config import (
+    AcceleratedInference,
+    encoder_supports_fused_kernels,
+    encoder_supports_pytorch_fast_path,
+    select_accelerated_backend,
+)
 
 GIB_BYTES = 1024**3
 SAFETY_VRAM_MARGIN_BYTES = 2 * GIB_BYTES
@@ -49,21 +61,27 @@ class AcceleratedSession:
 
 def default_memory_for_accelerated(
     accel: AcceleratedInference,
+    device: torch.device | None = None,
 ) -> MemoryEfficientInference:
     """Default chunking and offload paired with ``accel`` when ``auto``."""
+    unified = is_unified_memory_device(device)
     if accel.preset == "low_vram":
         return MemoryEfficientInference(
             chunk_tokens=LOW_VRAM_CHUNK_TOKENS,
-            host_offload_above_patches=LOW_VRAM_OFFLOAD_ABOVE_PATCHES,
+            host_offload_above_patches=(
+                None if unified else LOW_VRAM_OFFLOAD_ABOVE_PATCHES
+            ),
         )
     return MemoryEfficientInference(
         chunk_tokens=65_536,
-        host_offload_above_patches=DEFAULT_OFFLOAD_ABOVE_PATCHES,
+        host_offload_above_patches=(
+            None if unified else DEFAULT_OFFLOAD_ABOVE_PATCHES
+        ),
     )
 
 
 def unchunked_memory_for_tokens(num_tokens: int) -> MemoryEfficientInference:
-    """Single-tile GPU schedule used when ``memory_efficient='off'``."""
+    """Single-tile schedule used when ``memory_efficient='off'``."""
     return MemoryEfficientInference(
         chunk_tokens=max(MIN_CHUNK_TOKENS, num_tokens),
         host_offload_above_patches=None,
@@ -72,25 +90,16 @@ def unchunked_memory_for_tokens(num_tokens: int) -> MemoryEfficientInference:
 
 
 def _normalize_cuda_device(device: torch.device) -> torch.device:
-    if device.type == "cuda" and device.index is None:
-        return torch.device("cuda", torch.cuda.current_device())
-    return device
+    return normalize_device(device)
 
 
 def _free_vram_bytes(device: torch.device, accel: AcceleratedInference) -> int:
-    if device.type != "cuda":
-        return 1 << 40
-    norm_dev = _normalize_cuda_device(device)
-    free_driver, _ = torch.cuda.mem_get_info(norm_dev)
-    free_cached = int(torch.cuda.memory_reserved(norm_dev)) - int(
-        torch.cuda.memory_allocated(norm_dev)
-    )
     margin = (
         LOW_VRAM_SAFETY_MARGIN_BYTES
         if accel.preset == "low_vram"
         else SAFETY_VRAM_MARGIN_BYTES
     )
-    return int(free_driver) + max(0, free_cached) - margin
+    return device_free_memory_bytes(device, safety_margin_bytes=margin)
 
 
 def _choose_attend_slice(
@@ -100,8 +109,9 @@ def _choose_attend_slice(
     device: torch.device,
     accel: AcceleratedInference,
 ) -> tuple[int, bool]:
-    # K and V are already live in GPU memory when this runs; evaluate remaining
-    # free bytes for retaining Q (2 * N_local * C) plus attended + MLP buffers.
+    # K and V are already live in device memory when this runs; evaluate
+    # remaining free bytes for retaining Q (2 * N_local * C) plus attended +
+    # MLP buffers.
     free_bytes = _free_vram_bytes(device, accel)
     if free_bytes >= int(8.5 * num_tokens * channels):
         return num_tokens, True
@@ -130,12 +140,10 @@ def encode_images_accelerated(
     *,
     sequence_parallel: SequenceParallelInference | None = None,
 ) -> Tensor:
-    """Encode ``images`` into ``x_0`` using fused ViT kernels when enabled."""
-    from . import fused_ops
-
+    """Encode ``images`` into ``x_0`` using Triton or portable fast blocks."""
     if getattr(image_encoder, "training", False):
         raise RuntimeError("Accelerated LoopMap inference requires eval mode.")
-    exec_device = _normalize_cuda_device(
+    exec_device = normalize_device(
         next(image_encoder.parameters()).device if device is None else device
     )
     patches_per_frame = (images.shape[-2] // patch_size) * (
@@ -145,28 +153,67 @@ def encode_images_accelerated(
     eff_mem = memory_config or unchunked_memory_for_tokens(
         images.shape[0] * images.shape[1] * tokens_per_frame
     )
-    use_fused_enc = (
-        accel_config.fused_encoder
-        and encoder_supports_fused_kernels(image_encoder)
+    backend = select_accelerated_backend(
+        accel_config, model=None, device=exec_device
     )
-    with torch.cuda.device(exec_device):
-        fused_ops.ensure_bf16_linear_cache(
-            image_encoder,
-            enabled=(
-                accel_config.precache_bf16_weights
-                and use_fused_enc
-                and not has_w8a16_weights(image_encoder)
-            ),
-        )
-        encoder_fn = (
-            (
-                lambda chunk: fused_ops.encode_vit_images_fused(
-                    image_encoder, chunk
-                )
+    compute_dtype = device_compute_dtype(exec_device) or torch.float32
+
+    with device_context(exec_device):
+        if backend == "triton":
+            from . import fused_ops
+
+            triton_dtype = (
+                compute_dtype
+                if compute_dtype in (torch.bfloat16, torch.float16)
+                else torch.bfloat16
             )
-            if use_fused_enc
-            else image_encoder
-        )
+            use_fused_enc = (
+                accel_config.fused_encoder
+                and encoder_supports_fused_kernels(image_encoder)
+            )
+            fused_ops.ensure_bf16_linear_cache(
+                image_encoder,
+                enabled=(
+                    accel_config.precache_bf16_weights
+                    and use_fused_enc
+                    and not has_w8a16_weights(image_encoder)
+                ),
+                dtype=triton_dtype,
+            )
+            encoder_fn = (
+                (
+                    lambda chunk: fused_ops.encode_vit_images_fused(
+                        image_encoder, chunk, triton_dtype
+                    )
+                )
+                if use_fused_enc
+                else image_encoder
+            )
+        else:
+            from . import pytorch_ops
+
+            use_fast_enc = (
+                accel_config.fused_encoder
+                and encoder_supports_pytorch_fast_path(image_encoder)
+            )
+            pytorch_ops.ensure_compute_linear_cache(
+                image_encoder,
+                enabled=(
+                    accel_config.precache_bf16_weights
+                    and use_fast_enc
+                    and not has_w8a16_weights(image_encoder)
+                ),
+                dtype=compute_dtype,
+            )
+            encoder_fn = (
+                (
+                    lambda chunk: pytorch_ops.encode_vit_images_pytorch(
+                        image_encoder, chunk, compute_dtype
+                    )
+                )
+                if use_fast_enc
+                else image_encoder
+            )
         return encode_images_memory_efficient(
             encoder_fn,
             images,
@@ -184,10 +231,11 @@ def _gather_sparse_qkv_sp(
     tokens_per_frame: int,
     patch_token_start: int,
     sequence_parallel: SequenceParallelInference,
+    *,
+    use_triton: bool = True,
+    compute_dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[Tensor, Tensor, Tensor, int, int]:
     """Project local Q and exchange global K, V directly in ordered layout."""
-    from . import fused_ops
-
     local_tokens, channels = tokens_2d.shape
     num_heads = block.attn.num_heads
     head_dim = channels // num_heads
@@ -198,40 +246,55 @@ def _gather_sparse_qkv_sp(
     num_candidates = global_views * patches_per_frame
     num_special_total = global_views * patch_token_start
 
-    queries = torch.empty(
-        (num_heads, local_tokens, head_dim),
-        device=tokens_2d.device,
-        dtype=torch.bfloat16,
-    )
-    k_local = torch.empty_like(queries)
-    v_local = torch.empty_like(queries)
+    if use_triton:
+        from . import fused_ops
 
-    for chunk in chunks:
-        c_len = chunk.stop - chunk.start
-        norm1_bf16 = fused_ops.layer_norm_to_bf16(tokens_2d[chunk], block.norm1)
-        proj = fused_ops.linear_bf16(norm1_bf16, block.attn.qkv)
-        q_c = torch.empty(
-            (num_heads, c_len, head_dim),
+        queries = torch.empty(
+            (num_heads, local_tokens, head_dim),
             device=tokens_2d.device,
-            dtype=torch.bfloat16,
+            dtype=compute_dtype,
         )
-        k_c = torch.empty_like(q_c)
-        v_c = torch.empty_like(q_c)
-        fused_ops.normalize_heads(
-            proj,
-            block.attn,
-            (q_c, k_c, v_c),
-            (0, c_len * head_dim, head_dim),
+        k_local = torch.empty_like(queries)
+        v_local = torch.empty_like(queries)
+
+        for chunk in chunks:
+            c_len = chunk.stop - chunk.start
+            norm1_bf16 = (
+                fused_ops.layer_norm_to_bf16(tokens_2d[chunk], block.norm1)
+                if compute_dtype == torch.bfloat16
+                else fused_ops.layer_norm_to_bf16(
+                    tokens_2d[chunk], block.norm1, compute_dtype
+                )
+            )
+            proj = fused_ops.linear_bf16(norm1_bf16, block.attn.qkv)
+            q_c = torch.empty(
+                (num_heads, c_len, head_dim),
+                device=tokens_2d.device,
+                dtype=compute_dtype,
+            )
+            k_c = torch.empty_like(q_c)
+            v_c = torch.empty_like(q_c)
+            fused_ops.normalize_heads(
+                proj,
+                block.attn,
+                (q_c, k_c, v_c),
+                (0, c_len * head_dim, head_dim),
+            )
+            queries[:, chunk] = q_c
+            k_local[:, chunk] = k_c
+            v_local[:, chunk] = v_c
+            del proj, norm1_bf16, q_c, k_c, v_c
+    else:
+        from . import pytorch_ops
+
+        queries, k_local, v_local = pytorch_ops.project_qkv_for_sparse(
+            block, tokens_2d, chunks, compute_dtype, key_position=None
         )
-        queries[:, chunk] = q_c
-        k_local[:, chunk] = k_c
-        v_local[:, chunk] = v_c
-        del proj, norm1_bf16, q_c, k_c, v_c
 
     keys = torch.empty(
         (num_heads, global_tokens, head_dim),
         device=tokens_2d.device,
-        dtype=torch.bfloat16,
+        dtype=compute_dtype,
     )
     patch_start = sequence_parallel.view_offset * patches_per_frame
     patch_end = patch_start + local_views * patches_per_frame
@@ -273,6 +336,13 @@ def _gather_sparse_qkv_sp(
     return queries, keys, values, num_candidates, global_tokens
 
 
+def _make_generator(device: torch.device, seed: int) -> torch.Generator:
+    try:
+        return torch.Generator(device=device).manual_seed(seed)
+    except (RuntimeError, NotImplementedError):
+        return torch.Generator(device="cpu").manual_seed(seed)
+
+
 def _run_global_block_accelerated(
     block: nn.Module,
     tokens_2d: Tensor,
@@ -282,9 +352,12 @@ def _run_global_block_accelerated(
     layer_index: int,
     accel_config: AcceleratedInference,
     session: AcceleratedSession,
+    *,
+    use_triton: bool = True,
+    compute_dtype: torch.dtype = torch.bfloat16,
     sequence_parallel: SequenceParallelInference | None = None,
 ) -> None:
-    from . import fused_ops, sparse_ops
+    from . import sparse_ops
 
     local_tokens, channels = tokens_2d.shape
     num_heads = block.attn.num_heads
@@ -318,18 +391,46 @@ def _run_global_block_accelerated(
 
     patches_per_frame = tokens_per_frame - patch_token_start
     if use_dense or patches_per_frame <= 0:
-        if sequence_parallel is not None:
-            fused_ops.run_dense_global_block_sp_inplace(
-                block,
-                tokens_2d,
-                chunks,
-                sequence_parallel,
-                tokens_per_frame,
-            )
+        if use_triton:
+            from . import fused_ops
+
+            if sequence_parallel is not None:
+                fused_ops.run_dense_global_block_sp_inplace(
+                    block,
+                    tokens_2d,
+                    chunks,
+                    sequence_parallel,
+                    tokens_per_frame,
+                    compute_dtype,
+                )
+            else:
+                fused_ops.run_dense_global_block_inplace(
+                    block,
+                    tokens_2d,
+                    chunks,
+                    free_vram_bytes=free_bytes,
+                    compute_dtype=compute_dtype,
+                )
         else:
-            fused_ops.run_dense_global_block_inplace(
-                block, tokens_2d, chunks, free_vram_bytes=free_bytes
-            )
+            from . import pytorch_ops
+
+            if sequence_parallel is not None:
+                pytorch_ops.run_dense_global_block_sp_inplace(
+                    block,
+                    tokens_2d,
+                    chunks,
+                    sequence_parallel,
+                    tokens_per_frame,
+                    compute_dtype,
+                )
+            else:
+                pytorch_ops.run_dense_global_block_inplace(
+                    block,
+                    tokens_2d,
+                    chunks,
+                    free_vram_bytes=free_bytes,
+                    compute_dtype=compute_dtype,
+                )
         return
 
     if sequence_parallel is not None:
@@ -341,6 +442,8 @@ def _run_global_block_accelerated(
                 tokens_per_frame,
                 patch_token_start,
                 sequence_parallel,
+                use_triton=use_triton,
+                compute_dtype=compute_dtype,
             )
         )
         rank_seed = (
@@ -351,31 +454,44 @@ def _run_global_block_accelerated(
             local_tokens, tokens_per_frame, patch_token_start, tokens_2d.device
         )
         exact_end = local_tokens
-        shape = (num_heads, local_tokens, head_dim)
-        queries = torch.empty(
-            shape, device=tokens_2d.device, dtype=torch.bfloat16
-        )
-        keys = torch.empty_like(queries)
-        values = torch.empty_like(queries)
-        strides = (0, local_tokens * head_dim, head_dim)
-        for chunk in chunks:
-            norm1_bf16 = fused_ops.layer_norm_to_bf16(
-                tokens_2d[chunk], block.norm1
+        if use_triton:
+            from . import fused_ops
+
+            shape = (num_heads, local_tokens, head_dim)
+            queries = torch.empty(
+                shape, device=tokens_2d.device, dtype=compute_dtype
             )
-            proj = fused_ops.linear_bf16(norm1_bf16, block.attn.qkv)
-            fused_ops.normalize_heads(
-                proj,
-                block.attn,
-                (queries, keys, values),
-                strides,
+            keys = torch.empty_like(queries)
+            values = torch.empty_like(queries)
+            strides = (0, local_tokens * head_dim, head_dim)
+            for chunk in chunks:
+                norm1_bf16 = fused_ops.layer_norm_to_bf16(
+                    tokens_2d[chunk], block.norm1, compute_dtype
+                )
+                proj = fused_ops.linear_bf16(norm1_bf16, block.attn.qkv)
+                fused_ops.normalize_heads(
+                    proj,
+                    block.attn,
+                    (queries, keys, values),
+                    strides,
+                    key_position=key_pos,
+                    first_row=chunk.start,
+                )
+                del proj, norm1_bf16
+        else:
+            from . import pytorch_ops
+
+            queries, keys, values = pytorch_ops.project_qkv_for_sparse(
+                block,
+                tokens_2d,
+                chunks,
+                compute_dtype,
                 key_position=key_pos,
-                first_row=chunk.start,
             )
-            del proj, norm1_bf16
         rank_seed = accel_config.seed + layer_index
 
     eff_budget = accel_config.budget * exact_end / num_candidates
-    generator = torch.Generator(device=tokens_2d.device).manual_seed(rank_seed)
+    generator = _make_generator(tokens_2d.device, rank_seed)
 
     init_cents = None
     km_iters = sparse_ops.KMEANS_ITERATIONS
@@ -387,17 +503,35 @@ def _run_global_block_accelerated(
         init_cents = session.centroids[layer_index]
         km_iters = 2 if session.step == 2 else 1
 
-    plan, cents_fp32 = sparse_ops.build_sparse_plan(
-        queries,
-        keys,
-        values,
-        eff_budget,
-        num_candidates,
-        generator,
-        init_centroids=init_cents,
-        kmeans_iters=km_iters,
-        min_sampled_keys=accel_config.min_sampled_keys,
-    )
+    if use_triton:
+        from . import fused_ops
+
+        plan, cents_fp32 = sparse_ops.build_sparse_plan(
+            queries,
+            keys,
+            values,
+            eff_budget,
+            num_candidates,
+            generator,
+            init_centroids=init_cents,
+            kmeans_iters=km_iters,
+            min_sampled_keys=accel_config.min_sampled_keys,
+        )
+    else:
+        from . import pytorch_ops
+
+        plan, cents_fp32 = pytorch_ops.build_sparse_plan_pytorch(
+            queries,
+            keys,
+            values,
+            eff_budget,
+            num_candidates,
+            generator,
+            init_centroids=init_cents,
+            kmeans_iters=km_iters,
+            min_sampled_keys=accel_config.min_sampled_keys,
+        )
+
     if accel_config.warm_start_kmeans:
         session.centroids[layer_index] = cents_fp32
 
@@ -405,14 +539,24 @@ def _run_global_block_accelerated(
         local_tokens, channels, chunk_tokens, tokens_2d.device, accel_config
     )
     if retain_q and attend_tokens >= local_tokens:
-        attended_all = sparse_ops.attend_with_plan(
-            queries, keys, values, plan, 0, num_candidates, exact_end
-        ).flatten(1)
+        if use_triton:
+            attended_all = sparse_ops.attend_with_plan(
+                queries, keys, values, plan, 0, num_candidates, exact_end
+            ).flatten(1)
+        else:
+            attended_all = pytorch_ops.attend_with_plan_pytorch(
+                queries, keys, values, plan, 0, num_candidates, exact_end
+            ).flatten(1)
         del queries, keys, values, plan
         for chunk in chunks:
-            fused_ops.finish_block_inplace(
-                block, tokens_2d[chunk], attended_all[chunk]
-            )
+            if use_triton:
+                fused_ops.finish_block_inplace(
+                    block, tokens_2d[chunk], attended_all[chunk], compute_dtype
+                )
+            else:
+                pytorch_ops.finish_block_inplace(
+                    block, tokens_2d[chunk], attended_all[chunk], compute_dtype
+                )
         del attended_all
         return
 
@@ -424,10 +568,10 @@ def _run_global_block_accelerated(
         a_stop = min(a_start + attend_tokens, local_tokens)
         if queries_opt is not None:
             q_slice = queries_opt[:, a_start:a_stop]
-        else:
+        elif use_triton:
             s_len = a_stop - a_start
             norm1_bf16 = fused_ops.layer_norm_to_bf16(
-                tokens_2d[a_start:a_stop], block.norm1
+                tokens_2d[a_start:a_stop], block.norm1, compute_dtype
             )
             q_proj = fused_ops.q_linear_bf16(
                 norm1_bf16, block.attn.qkv, channels
@@ -437,24 +581,43 @@ def _run_global_block_accelerated(
                 s_len,
                 head_dim,
                 device=tokens_2d.device,
-                dtype=torch.bfloat16,
+                dtype=compute_dtype,
             )
             fused_ops.normalize_heads(
                 q_proj, block.attn, (q_slice,), (0, s_len * head_dim, head_dim)
             )
             del q_proj, norm1_bf16
-        attended = sparse_ops.attend_with_plan(
-            q_slice, keys, values, plan, a_start, num_candidates, exact_end
-        ).flatten(1)
+        else:
+            q_slice = pytorch_ops.project_q_slice_for_sparse(
+                block, tokens_2d[a_start:a_stop], compute_dtype
+            )
+
+        if use_triton:
+            attended = sparse_ops.attend_with_plan(
+                q_slice, keys, values, plan, a_start, num_candidates, exact_end
+            ).flatten(1)
+        else:
+            attended = pytorch_ops.attend_with_plan_pytorch(
+                q_slice, keys, values, plan, a_start, num_candidates, exact_end
+            ).flatten(1)
         del q_slice
         c_first = a_start // chunk_tokens
         c_stop = (a_stop + chunk_tokens - 1) // chunk_tokens
         for chunk in chunks[c_first:c_stop]:
-            fused_ops.finish_block_inplace(
-                block,
-                tokens_2d[chunk],
-                attended[chunk.start - a_start : chunk.stop - a_start],
-            )
+            if use_triton:
+                fused_ops.finish_block_inplace(
+                    block,
+                    tokens_2d[chunk],
+                    attended[chunk.start - a_start : chunk.stop - a_start],
+                    compute_dtype,
+                )
+            else:
+                pytorch_ops.finish_block_inplace(
+                    block,
+                    tokens_2d[chunk],
+                    attended[chunk.start - a_start : chunk.stop - a_start],
+                    compute_dtype,
+                )
         del attended
 
 
@@ -469,12 +632,24 @@ def _refine_single_sample_accelerated(
     retained_outputs: RetainedOutputs,
     exec_device: torch.device,
     session: AcceleratedSession,
+    *,
+    use_triton: bool,
+    compute_dtype: torch.dtype,
     sequence_parallel: SequenceParallelInference | None = None,
 ) -> tuple[list[Tensor | None], Tensor]:
-    from . import fused_ops
+    if use_triton:
+        from . import fused_ops as ops
+    else:
+        from . import pytorch_ops as ops
 
-    tokens = fused_ops.build_aggregator_input(
-        token_fusion, original_tokens, latent_state, eff_mem, exec_device
+    tokens = (
+        ops.build_aggregator_input(
+            token_fusion, original_tokens, latent_state, eff_mem, exec_device
+        )
+        if use_triton
+        else ops.build_aggregator_input_pytorch(
+            token_fusion, original_tokens, latent_state, eff_mem, exec_device
+        )
     )
     _, num_frames, num_tokens, embed_dim = tokens.shape
     patch_token_start = aggregator.patch_token_start
@@ -484,19 +659,21 @@ def _refine_single_sample_accelerated(
     final_layer = aggregator.depth - 1
     outputs: list[Tensor | None] = [None] * aggregator.depth
 
+    autocast_enabled = compute_dtype != torch.float32
     with torch.autocast(
         device_type=exec_device.type,
-        dtype=torch.bfloat16,
-        enabled=exec_device.type == "cuda",
+        dtype=compute_dtype if autocast_enabled else torch.bfloat16,
+        enabled=autocast_enabled,
         cache_enabled=False,
     ):
         for layer_idx in range(aggregator.depth):
             frame_view = tokens.view(num_frames, num_tokens, embed_dim)
             for start in range(0, frame_view.shape[0], frames_per_chunk):
-                fused_ops.run_dense_block_inplace(
+                ops.run_dense_block_inplace(
                     aggregator.frame_blocks[layer_idx],
                     frame_view[start : start + frames_per_chunk],
                     frame_rope,
+                    compute_dtype,
                 )
 
             retained = None
@@ -523,6 +700,8 @@ def _refine_single_sample_accelerated(
                     layer_idx,
                     accel_config,
                     session,
+                    use_triton=use_triton,
+                    compute_dtype=compute_dtype,
                     sequence_parallel=sequence_parallel,
                 )
             elif sequence_parallel is not None:
@@ -537,8 +716,11 @@ def _refine_single_sample_accelerated(
                         embed_dim,
                     )
                 )
-                fused_ops.run_dense_block_inplace(
-                    aggregator.inter_frame_blocks[layer_idx], all_special, None
+                ops.run_dense_block_inplace(
+                    aggregator.inter_frame_blocks[layer_idx],
+                    all_special,
+                    None,
+                    compute_dtype,
                 )
                 tokens[:, :, :patch_token_start] = all_special.view(
                     1,
@@ -552,8 +734,11 @@ def _refine_single_sample_accelerated(
                 special = (
                     special_slice if in_place else special_slice.contiguous()
                 ).view(1, num_frames * patch_token_start, embed_dim)
-                fused_ops.run_dense_block_inplace(
-                    aggregator.inter_frame_blocks[layer_idx], special, None
+                ops.run_dense_block_inplace(
+                    aggregator.inter_frame_blocks[layer_idx],
+                    special,
+                    None,
+                    compute_dtype,
                 )
                 if not in_place:
                     tokens[:, :, :patch_token_start] = special.view(
@@ -589,9 +774,7 @@ def refine_latent_accelerated(
     *,
     sequence_parallel: SequenceParallelInference | None = None,
 ) -> tuple[list[Tensor | None], Tensor]:
-    """Run one accelerated fusion + aggregator pass on one or more GPUs."""
-    from . import fused_ops
-
+    """Run one accelerated fusion + aggregator pass on one or more devices."""
     check_memory_efficient_support()
     if aggregator.training:
         raise RuntimeError("Accelerated LoopMap inference requires eval mode.")
@@ -599,10 +782,23 @@ def refine_latent_accelerated(
         raise ValueError("latent state shape must match raw input tokens.")
 
     batch_size, num_frames, num_tokens, _ = original_tokens.shape
-    exec_device = _normalize_cuda_device(device)
+    exec_device = normalize_device(device)
     eff_mem = memory_config or unchunked_memory_for_tokens(
         num_frames * num_tokens
     )
+    backend = select_accelerated_backend(
+        accel_config, model=None, device=exec_device
+    )
+    use_triton = backend == "triton"
+    raw_dtype = device_compute_dtype(exec_device)
+    if use_triton:
+        compute_dtype = (
+            raw_dtype
+            if raw_dtype in (torch.bfloat16, torch.float16)
+            else torch.bfloat16
+        )
+    else:
+        compute_dtype = torch.float32 if raw_dtype is None else raw_dtype
 
     if latent_state is None:
         session.reset()
@@ -610,14 +806,30 @@ def refine_latent_accelerated(
     else:
         session.step += 1
 
-    with torch.cuda.device(exec_device):
-        fused_ops.ensure_bf16_linear_cache(
-            aggregator,
-            enabled=(
-                accel_config.precache_bf16_weights
-                and not has_w8a16_weights(aggregator)
-            ),
-        )
+    with device_context(exec_device):
+        if use_triton:
+            from . import fused_ops
+
+            fused_ops.ensure_bf16_linear_cache(
+                aggregator,
+                enabled=(
+                    accel_config.precache_bf16_weights
+                    and not has_w8a16_weights(aggregator)
+                ),
+                dtype=compute_dtype,
+            )
+        else:
+            from . import pytorch_ops
+
+            pytorch_ops.ensure_compute_linear_cache(
+                aggregator,
+                enabled=(
+                    accel_config.precache_bf16_weights
+                    and not has_w8a16_weights(aggregator)
+                ),
+                dtype=compute_dtype,
+            )
+
         if batch_size == 1:
             return _refine_single_sample_accelerated(
                 aggregator,
@@ -630,6 +842,8 @@ def refine_latent_accelerated(
                 retained_outputs,
                 exec_device,
                 session,
+                use_triton=use_triton,
+                compute_dtype=compute_dtype,
                 sequence_parallel=sequence_parallel,
             )
 
@@ -653,6 +867,8 @@ def refine_latent_accelerated(
                 retained_outputs,
                 exec_device,
                 sample_session,
+                use_triton=use_triton,
+                compute_dtype=compute_dtype,
                 sequence_parallel=sequence_parallel,
             )
             per_sample_outputs.append(s_out)

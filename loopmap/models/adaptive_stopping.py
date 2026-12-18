@@ -189,10 +189,10 @@ def latent_token_rmse_terms(
         )
 
     device = current_latent.device if compute_device is None else compute_device
-    if accelerated and device.type == "cuda":
-        from .accelerated.config import triton_is_available
+    if accelerated and device.type in ("cuda", "xpu"):
+        from .accelerated.config import triton_is_usable
 
-        if triton_is_available():
+        if triton_is_usable(device):
             from .accelerated.fused_ops import compute_latent_token_rmse_fast
 
             fast_terms = compute_latent_token_rmse_fast(

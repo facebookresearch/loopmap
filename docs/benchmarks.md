@@ -28,6 +28,22 @@ Measured on a single NVIDIA A100-SXM4-80GB with default `MemoryEfficientInferenc
 
 ---
 
+## Cross-platform benchmarks (AMD ROCm & Apple Silicon)
+
+End-to-end measurements of `LoopMapper.loop` on the 1.1B checkpoint (`624×416`, 4 iterations) across non-CUDA accelerators:
+
+| Hardware / Backend | Mode | Weights | 16 frames | 100 frames | 500 frames |
+|---|---|---:|---|---|---|
+| **AMD Instinct MI350X (ROCm 7.0, Triton 3.7)** | **`balanced` + `auto`** | `1.81 GiB` | **`0.4 s` / `3.73 GiB`** | **`2.7 s` / `7.97 GiB`** | **`19.5 s` / `31.57 GiB`** |
+| AMD Instinct MI350X (ROCm unaccelerated) | `off` + `on` (dense) | `1.81 GiB` | `0.6 s` / `3.73 GiB` | `8.0 s` / `9.65 GiB` | — |
+| **Apple M5 Max 64 GB (PyTorch MPS)** | **`balanced` + `auto`** | `1.74 GiB` | `6.0 s` / `5.14 GiB` | — | — |
+| Apple M5 Max 64 GB (PyTorch MPS plain) | `off` + `off` | `4.27 GiB` | `5.4 s` / `7.16 GiB` | `160.2 s` / `20.37 GiB` | — |
+| **Apple M5 Max 64 GB (Native MLX)** | **`balanced` + `auto`** | **`0.90 GiB`** | `6.7 s` / `6.88 GiB` | `233.4 s` / `12.30 GiB` *(dense)* | — |
+
+On AMD MI350X, all 13 Triton kernels run natively (`3.0×` faster than MI350X dense at 100 frames and `2.1–3.0×` faster than A100 across 16–500 frames, with `0.039%` median depth difference vs. ROCm PyTorch). On Apple Silicon MPS, portable PyTorch ASAP3R surpasses dense MPS SDPA per global-attention layer above ~140 frames (`1.34×` faster at 200 frames) while keeping W8A16 weights at `1.74 GiB` (`0.90 GiB` with native MLX).
+
+---
+
 ## Unaccelerated dense schedules (NVIDIA H200 141 GB)
 
 Reference measurements of the unaccelerated dense PyTorch schedules (`--accelerate off`) on a single NVIDIA H200 (141 GB):
@@ -78,4 +94,4 @@ loopmap-benchmark-memory --checkpoint loopmap.safetensors --tf32 --no-quantize-w
     --accelerate off --memory-efficient offload --frames 1 10 25 50 100 200 300 400 500 750 1000 1500 2000
 ```
 
-Pass `--accelerate {auto,balanced,sparse,low_vram,off}`, `--memory-efficient {auto,on,offload,low_vram,off}`, or `--num-gpus P` for other configurations. The command prints one JSON record per frame count (checkpoint-load peaks, peak allocated and reserved GPU memory, host input size, TF32 flags, and runtime) and stops at the first CUDA OOM.
+Pass `--device {cuda,xpu,mps,mlx,cpu}`, `--accelerate {auto,balanced,sparse,low_vram,off}`, `--memory-efficient {auto,on,offload,low_vram,off}`, or `--num-gpus P` for other configurations. The command prints one JSON record per frame count (checkpoint-load peaks, peak allocated and reserved device memory, host input size, TF32 flags, and runtime) and stops at the first OOM.

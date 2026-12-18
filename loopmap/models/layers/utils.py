@@ -93,7 +93,14 @@ def fix_random_seeds(seed: int = 31):
     Fix random seeds.
     """
     torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    if hasattr(torch, "xpu") and torch.xpu.is_available():
+        torch.xpu.manual_seed_all(seed)
+    if getattr(torch.backends, "mps", None) is not None and (
+        torch.backends.mps.is_available()
+    ):
+        torch.mps.manual_seed(seed)
     np.random.seed(seed)
     random.seed(seed)
 

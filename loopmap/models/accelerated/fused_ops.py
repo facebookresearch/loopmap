@@ -27,6 +27,11 @@ except ImportError:  # pragma: no cover - CPU/macOS/Windows without Triton
     )
     tl = SimpleNamespace(constexpr=lambda x=None: x)  # type: ignore[assignment]
 
+from loopmap.models._device import (
+    device_context,
+    is_nvidia_cuda_device,
+    normalize_device,
+)
 from loopmap.models.memory_efficient_inference import (
     MemoryEfficientInference,
     _frame_tiles,
@@ -83,7 +88,7 @@ def scaled_dot_product_attention_bthd(
     batch_size, seq_q, num_heads, head_dim = q_bthd.shape
     seq_kv = k_bthd.shape[1]
     channels = num_heads * head_dim
-    if q_bthd.device.type != "cuda":
+    if not is_nvidia_cuda_device(q_bthd.device):
         out = F.scaled_dot_product_attention(
             q_bthd.transpose(1, 2),
             k_bthd.transpose(1, 2),
@@ -159,8 +164,10 @@ def _linear_cache_signature(linear: nn.Linear) -> tuple[object, ...]:
     )
 
 
-def _refresh_linear_bf16(linear: nn.Linear) -> None:
-    sig = _linear_cache_signature(linear)
+def _refresh_linear_bf16(
+    linear: nn.Linear, dtype: torch.dtype = torch.bfloat16
+) -> None:
+    sig = (dtype, *_linear_cache_signature(linear))
     cached_w = getattr(linear, CACHED_W_ATTR, None)
     if (
         cached_w is not None
@@ -169,9 +176,9 @@ def _refresh_linear_bf16(linear: nn.Linear) -> None:
     ):
         return
     with torch.no_grad():
-        w_bf16 = linear.weight.to(torch.bfloat16).contiguous()
+        w_bf16 = linear.weight.to(dtype).contiguous()
         bias = masked_linear_bias(linear)
-        b_bf16 = None if bias is None else bias.to(torch.bfloat16).contiguous()
+        b_bf16 = None if bias is None else bias.to(dtype).contiguous()
         linear.register_buffer(CACHED_W_ATTR, w_bf16, persistent=False)
         linear.register_buffer(CACHED_B_ATTR, b_bf16, persistent=False)
         if linear.out_features == 3 * linear.in_features:
@@ -187,8 +194,13 @@ def _refresh_linear_bf16(linear: nn.Linear) -> None:
         setattr(linear, CACHED_SIG_ATTR, sig)
 
 
-def ensure_bf16_linear_cache(module: nn.Module, *, enabled: bool) -> None:
-    """Populate or clear cached BF16 weights on ``nn.Linear`` submodules."""
+def ensure_bf16_linear_cache(
+    module: nn.Module,
+    *,
+    enabled: bool,
+    dtype: torch.dtype = torch.bfloat16,
+) -> None:
+    """Populate or clear cached low-precision weights on ``nn.Linear``."""
     if not enabled:
         clear_bf16_linear_cache(module)
         return
@@ -197,9 +209,9 @@ def ensure_bf16_linear_cache(module: nn.Module, *, enabled: bool) -> None:
             isinstance(sub, nn.Linear)
             and not isinstance(sub, W8A16Linear)
             and sub.weight.numel() > 0
-            and sub.weight.device.type == "cuda"
+            and sub.weight.device.type in ("cuda", "xpu")
         ):
-            _refresh_linear_bf16(sub)
+            _refresh_linear_bf16(sub, dtype)
 
 
 def clear_bf16_linear_cache(module: nn.Module) -> None:
@@ -218,20 +230,15 @@ def clear_bf16_linear_cache(module: nn.Module) -> None:
 
 
 def linear_bf16(x_bf16: Tensor, linear: nn.Linear) -> Tensor:
-    """Apply ``linear`` in BF16 using W8A16 or validated cached BF16 weights."""
+    """Apply ``linear`` in ``x_bf16.dtype`` using W8A16 or validated cache."""
     if isinstance(linear, W8A16Linear):
         w = linear.dequantize_weight(x_bf16.dtype)
-        if x_bf16.dtype == torch.bfloat16:
-            b = linear.cached_bf16_bias()
-        else:
-            bias_raw = masked_linear_bias(linear)
-            b = None if bias_raw is None else bias_raw.to(x_bf16.dtype)
+        b = linear.cached_bias(x_bf16.dtype)
         return F.linear(x_bf16, w, b)
     if CACHED_W_ATTR in linear._buffers:
-        if getattr(linear, CACHED_SIG_ATTR, None) != _linear_cache_signature(
-            linear
-        ):
-            _refresh_linear_bf16(linear)
+        expected_sig = (x_bf16.dtype, *_linear_cache_signature(linear))
+        if getattr(linear, CACHED_SIG_ATTR, None) != expected_sig:
+            _refresh_linear_bf16(linear, x_bf16.dtype)
         weight = linear._buffers.get(CACHED_W_ATTR)
         if weight is not None and weight.device == x_bf16.device:
             return F.linear(x_bf16, weight, linear._buffers.get(CACHED_B_ATTR))
@@ -246,22 +253,15 @@ def linear_bf16(x_bf16: Tensor, linear: nn.Linear) -> Tensor:
 
 
 def q_linear_bf16(x_bf16: Tensor, qkv: nn.Linear, channels: int) -> Tensor:
-    """Project only the query rows ``[:channels]`` of ``qkv`` in BF16."""
+    """Project only the query rows ``[:channels]`` of ``qkv``."""
     if isinstance(qkv, W8A16Linear):
         w = qkv.dequantize_weight(x_bf16.dtype, out_rows=channels)
-        if x_bf16.dtype == torch.bfloat16:
-            b = qkv.cached_bf16_bias(out_rows=channels)
-        else:
-            bias_raw = masked_linear_bias(qkv)
-            b = (
-                None
-                if bias_raw is None
-                else bias_raw[:channels].to(x_bf16.dtype)
-            )
+        b = qkv.cached_bias(x_bf16.dtype, out_rows=channels)
         return F.linear(x_bf16, w, b)
     if CACHED_QW_ATTR in qkv._buffers:
-        if getattr(qkv, CACHED_SIG_ATTR, None) != _linear_cache_signature(qkv):
-            _refresh_linear_bf16(qkv)
+        expected_sig = (x_bf16.dtype, *_linear_cache_signature(qkv))
+        if getattr(qkv, CACHED_SIG_ATTR, None) != expected_sig:
+            _refresh_linear_bf16(qkv, x_bf16.dtype)
         q_weight = qkv._buffers.get(CACHED_QW_ATTR)
         if q_weight is not None and q_weight.device == x_bf16.device:
             return F.linear(x_bf16, q_weight, qkv._buffers.get(CACHED_QB_ATTR))
@@ -514,10 +514,12 @@ def _layer_norm_kernel(
     )
 
 
-def layer_norm_to_bf16(x: Tensor, norm: nn.LayerNorm) -> Tensor:
-    """Compute FP32 LayerNorm on ``x`` ``(M, C)`` and write BF16 output."""
+def layer_norm_to_bf16(
+    x: Tensor, norm: nn.LayerNorm, compute_dtype: torch.dtype = torch.bfloat16
+) -> Tensor:
+    """Compute FP32 LayerNorm on ``x`` ``(M, C)`` in ``compute_dtype``."""
     num_rows, channels = x.shape
-    out = torch.empty(num_rows, channels, device=x.device, dtype=torch.bfloat16)
+    out = torch.empty(num_rows, channels, device=x.device, dtype=compute_dtype)
     _layer_norm_kernel[(triton.cdiv(num_rows, NORM_ROW_BLOCK),)](
         x,
         norm.weight,
@@ -614,11 +616,15 @@ def _add_scaled_and_layer_norm_kernel(
 
 
 def add_scaled_and_layer_norm_to_bf16(
-    x: Tensor, update: Tensor, gamma: Tensor, norm: nn.LayerNorm
+    x: Tensor,
+    update: Tensor,
+    gamma: Tensor,
+    norm: nn.LayerNorm,
+    compute_dtype: torch.dtype = torch.bfloat16,
 ) -> Tensor:
-    """Update ``x`` in place with ``update * gamma`` and return BF16 LN(x)."""
+    """Update ``x`` in place with ``update * gamma`` and return LN(x)."""
     num_rows, channels = x.shape
-    out = torch.empty(num_rows, channels, device=x.device, dtype=torch.bfloat16)
+    out = torch.empty(num_rows, channels, device=x.device, dtype=compute_dtype)
     _add_scaled_and_layer_norm_kernel[
         (triton.cdiv(num_rows, FUSED_RES_NORM_ROW_BLOCK),)
     ](
@@ -666,11 +672,16 @@ def apply_mlp(mlp: nn.Module, hidden_bf16: Tensor) -> Tensor:
     return linear_bf16(activations, mlp.fc2)
 
 
-def finish_block_inplace(block: nn.Module, x: Tensor, attended: Tensor) -> None:
+def finish_block_inplace(
+    block: nn.Module,
+    x: Tensor,
+    attended: Tensor,
+    compute_dtype: torch.dtype = torch.bfloat16,
+) -> None:
     """Apply output projection, LayerScale residual, norm2, and MLP in place."""
     proj_out = linear_bf16(attended, block.attn.proj)
     norm2_bf16 = add_scaled_and_layer_norm_to_bf16(
-        x, proj_out, block.ls1.gamma, block.norm2
+        x, proj_out, block.ls1.gamma, block.norm2, compute_dtype
     )
     mlp_out = apply_mlp(block.mlp, norm2_bf16)
     add_scaled_residual(x, mlp_out, block.ls2.gamma)
@@ -680,13 +691,14 @@ def run_dense_block_inplace(
     block: nn.Module,
     tokens_3d: Tensor,
     rope: tuple[Tensor, Tensor] | None = None,
+    compute_dtype: torch.dtype = torch.bfloat16,
 ) -> None:
     """Run a dense ``SelfAttentionBlock`` in place on ``(B_frames, T, C)``."""
     b_frames, seq_len, channels = tokens_3d.shape
     num_heads = block.attn.num_heads
     head_dim = channels // num_heads
     flat_tokens = tokens_3d.view(-1, channels)
-    norm1_bf16 = layer_norm_to_bf16(flat_tokens, block.norm1)
+    norm1_bf16 = layer_norm_to_bf16(flat_tokens, block.norm1, compute_dtype)
     projection = linear_bf16(norm1_bf16, block.attn.qkv)
 
     strides_bthd = (
@@ -695,7 +707,7 @@ def run_dense_block_inplace(
         num_heads * head_dim,
     )
     shape_bthd = (b_frames, seq_len, num_heads, head_dim)
-    q = torch.empty(shape_bthd, device=flat_tokens.device, dtype=torch.bfloat16)
+    q = torch.empty(shape_bthd, device=flat_tokens.device, dtype=compute_dtype)
     k = torch.empty_like(q)
     v = torch.empty_like(q)
     normalize_heads(
@@ -709,7 +721,7 @@ def run_dense_block_inplace(
     del projection, norm1_bf16
     attended = scaled_dot_product_attention_bthd(q, k, v)
     del q, k, v
-    finish_block_inplace(block, flat_tokens, attended)
+    finish_block_inplace(block, flat_tokens, attended, compute_dtype)
 
 
 def run_dense_global_block_inplace(
@@ -718,6 +730,7 @@ def run_dense_global_block_inplace(
     chunks: list[slice],
     *,
     free_vram_bytes: int,
+    compute_dtype: torch.dtype = torch.bfloat16,
 ) -> None:
     """Run exact dense global attention in place on ``(N, C)`` FP32 tokens."""
     num_tokens, channels = tokens.shape
@@ -729,12 +742,14 @@ def run_dense_global_block_inplace(
         q = torch.empty(
             (1, num_tokens, num_heads, head_dim),
             device=tokens.device,
-            dtype=torch.bfloat16,
+            dtype=compute_dtype,
         )
         k = torch.empty_like(q)
         v = torch.empty_like(q)
         for chunk in chunks:
-            norm1_bf16 = layer_norm_to_bf16(tokens[chunk], block.norm1)
+            norm1_bf16 = layer_norm_to_bf16(
+                tokens[chunk], block.norm1, compute_dtype
+            )
             projection = linear_bf16(norm1_bf16, block.attn.qkv)
             normalize_heads(
                 projection,
@@ -747,24 +762,28 @@ def run_dense_global_block_inplace(
         attended_all = scaled_dot_product_attention_bthd(q, k, v)
         del q, k, v
         for chunk in chunks:
-            finish_block_inplace(block, tokens[chunk], attended_all[chunk])
+            finish_block_inplace(
+                block, tokens[chunk], attended_all[chunk], compute_dtype
+            )
         del attended_all
         return
 
     k = torch.empty(
         (1, num_tokens, num_heads, head_dim),
         device=tokens.device,
-        dtype=torch.bfloat16,
+        dtype=compute_dtype,
     )
     v = torch.empty_like(k)
     q_tmp = torch.empty(
         (1, chunks[0].stop - chunks[0].start, num_heads, head_dim),
         device=tokens.device,
-        dtype=torch.bfloat16,
+        dtype=compute_dtype,
     )
     for chunk in chunks:
         c_len = chunk.stop - chunk.start
-        norm1_bf16 = layer_norm_to_bf16(tokens[chunk], block.norm1)
+        norm1_bf16 = layer_norm_to_bf16(
+            tokens[chunk], block.norm1, compute_dtype
+        )
         projection = linear_bf16(norm1_bf16, block.attn.qkv)
         normalize_heads(
             projection,
@@ -777,18 +796,20 @@ def run_dense_global_block_inplace(
 
     for chunk in chunks:
         c_len = chunk.stop - chunk.start
-        norm1_bf16 = layer_norm_to_bf16(tokens[chunk], block.norm1)
+        norm1_bf16 = layer_norm_to_bf16(
+            tokens[chunk], block.norm1, compute_dtype
+        )
         q_proj = q_linear_bf16(norm1_bf16, block.attn.qkv, channels)
         q_chunk = torch.empty(
             (1, c_len, num_heads, head_dim),
             device=tokens.device,
-            dtype=torch.bfloat16,
+            dtype=compute_dtype,
         )
         normalize_heads(q_proj, block.attn, (q_chunk,), strides_bthd)
         del q_proj, norm1_bf16
         attended = scaled_dot_product_attention_bthd(q_chunk, k, v)
         del q_chunk
-        finish_block_inplace(block, tokens[chunk], attended)
+        finish_block_inplace(block, tokens[chunk], attended, compute_dtype)
         del attended
 
 
@@ -798,6 +819,7 @@ def run_dense_global_block_sp_inplace(
     chunks: list[slice],
     sequence_parallel: object,
     tokens_per_frame: int,
+    compute_dtype: torch.dtype = torch.bfloat16,
 ) -> None:
     """Run exact dense global attention across sequence-parallel ranks."""
     local_tokens, channels = tokens.shape
@@ -810,17 +832,19 @@ def run_dense_global_block_sp_inplace(
     k = torch.empty(
         (1, global_tokens, num_heads, head_dim),
         device=tokens.device,
-        dtype=torch.bfloat16,
+        dtype=compute_dtype,
     )
     v = torch.empty_like(k)
     q_tmp = torch.empty(
         (1, chunks[0].stop - chunks[0].start, num_heads, head_dim),
         device=tokens.device,
-        dtype=torch.bfloat16,
+        dtype=compute_dtype,
     )
     for chunk in chunks:
         c_len = chunk.stop - chunk.start
-        norm1_bf16 = layer_norm_to_bf16(tokens[chunk], block.norm1)
+        norm1_bf16 = layer_norm_to_bf16(
+            tokens[chunk], block.norm1, compute_dtype
+        )
         projection = linear_bf16(norm1_bf16, block.attn.qkv)
         dst = slice(token_offset + chunk.start, token_offset + chunk.stop)
         normalize_heads(
@@ -841,22 +865,28 @@ def run_dense_global_block_sp_inplace(
 
     for chunk in chunks:
         c_len = chunk.stop - chunk.start
-        norm1_bf16 = layer_norm_to_bf16(tokens[chunk], block.norm1)
+        norm1_bf16 = layer_norm_to_bf16(
+            tokens[chunk], block.norm1, compute_dtype
+        )
         q_proj = q_linear_bf16(norm1_bf16, block.attn.qkv, channels)
         q_chunk = torch.empty(
             (1, c_len, num_heads, head_dim),
             device=tokens.device,
-            dtype=torch.bfloat16,
+            dtype=compute_dtype,
         )
         normalize_heads(q_proj, block.attn, (q_chunk,), strides_bthd)
         del q_proj, norm1_bf16
         attended = scaled_dot_product_attention_bthd(q_chunk, k, v)
         del q_chunk
-        finish_block_inplace(block, tokens[chunk], attended)
+        finish_block_inplace(block, tokens[chunk], attended, compute_dtype)
         del attended
 
 
-def encode_vit_images_fused(image_encoder: nn.Module, images: Tensor) -> Tensor:
+def encode_vit_images_fused(
+    image_encoder: nn.Module,
+    images: Tensor,
+    compute_dtype: torch.dtype = torch.bfloat16,
+) -> Tensor:
     """Run DINOv3 ViT-L patch encoding with fused Triton blocks."""
     batch_size, num_frames, num_channels, height, width = images.shape
     patch_size = image_encoder.patch_size
@@ -875,8 +905,8 @@ def encode_vit_images_fused(image_encoder: nn.Module, images: Tensor) -> Tensor:
     vit = image_encoder.patch_embed
     with torch.autocast(
         device_type=images.device.type,
-        dtype=torch.bfloat16,
-        enabled=images.device.type == "cuda",
+        dtype=compute_dtype,
+        enabled=images.device.type in ("cuda", "xpu"),
         cache_enabled=False,
     ):
         x, (h_grid, w_grid) = vit.prepare_tokens_with_masks(normalized, None)
@@ -887,7 +917,7 @@ def encode_vit_images_fused(image_encoder: nn.Module, images: Tensor) -> Tensor:
         else None
     )
     for blk in vit.blocks:
-        run_dense_block_inplace(blk, x, rope)
+        run_dense_block_inplace(blk, x, rope, compute_dtype)
     n_prefix = vit.n_storage_tokens + 1
     patch_x = x[:, n_prefix:].contiguous()
     return F.layer_norm(
@@ -978,14 +1008,10 @@ def compute_latent_token_rmse_fast(
     *,
     sequence_parallel: object = None,
 ) -> tuple[Tensor, Tensor] | None:
-    """Compute ``(camera_rmse, patch_rmse)`` on CUDA via streaming Triton."""
-    if device.type != "cuda":
+    """Compute ``(camera_rmse, patch_rmse)`` via streaming Triton."""
+    if device.type not in ("cuda", "xpu"):
         return None
-    norm_dev = (
-        torch.device("cuda", torch.cuda.current_device())
-        if device.index is None
-        else device
-    )
+    norm_dev = normalize_device(device)
     if (
         previous_latent.device != norm_dev
         or current_latent.device != norm_dev
@@ -1001,7 +1027,7 @@ def compute_latent_token_rmse_fast(
     prev_2d = previous_latent.reshape(-1, channels)
     curr_2d = current_latent.reshape(-1, channels)
     num_rows = prev_2d.shape[0]
-    with torch.cuda.device(norm_dev):
+    with device_context(norm_dev):
         token_rmse = torch.empty(num_rows, device=norm_dev, dtype=torch.float32)
         _latent_rmse_kernel[(triton.cdiv(num_rows, 8),)](
             prev_2d,

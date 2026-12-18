@@ -39,6 +39,7 @@ loopmap-benchmark-memory = "loopmap.cli.benchmark_memory:main"
 demo = ["gradio>=6", "trimesh", "onnxruntime"]
 dev = ["pytest", "pre-commit", "ruff==0.16.10", "trimesh"]
 colmap-test = ["pycolmap>=3.12"]
+mlx = ["mlx>=0.20"]
 
 [tool.setuptools.dynamic]
 version = { attr = "loopmap._version.__version__" }

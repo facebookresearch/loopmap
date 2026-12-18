@@ -16,6 +16,11 @@ from functools import lru_cache
 import torch
 from torch import Tensor
 
+from loopmap.models._device import (
+    device_multiprocessor_count,
+    is_nvidia_cuda_device,
+)
+
 try:
     import triton
     import triton.language as tl
@@ -127,8 +132,8 @@ def order_candidate_and_special_keys(
 
 
 @lru_cache(maxsize=8)
-def _multiprocessor_count(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).multi_processor_count
+def _multiprocessor_count(device_type: str, device_index: int) -> int:
+    return device_multiprocessor_count(torch.device(device_type, device_index))
 
 
 @lru_cache(maxsize=8)
@@ -144,11 +149,20 @@ def _is_sm100_or_newer(device_index: int) -> bool:
     return torch.cuda.get_device_capability(device_index)[0] >= 10
 
 
+def _triton_stages(device: torch.device, nvidia_stages: int) -> int:
+    """Keep NVIDIA software-pipelining stages verbatim; cap on ROCm/XPU."""
+    if is_nvidia_cuda_device(device):
+        return nvidia_stages
+    return min(nvidia_stages, 2)
+
+
 def _assign_cluster_block(
     num_queries: int, num_clusters: int, device: torch.device
 ) -> int:
-    if device.type == "cuda" and _is_sm100_or_newer(
-        0 if device.index is None else device.index
+    if (
+        device.type == "cuda"
+        and getattr(torch.version, "hip", None) is None
+        and _is_sm100_or_newer(0 if device.index is None else device.index)
     ):
         return 64
     return 128 if (num_queries >= 262_144 and num_clusters >= 128) else 64
@@ -293,7 +307,7 @@ def _assign_to_centroids(
         else None
     )
     rounded = (
-        centroids.to(torch.bfloat16)
+        centroids.to(queries.dtype)
         .reshape(num_heads * num_clusters, head_dim)
         .contiguous()
     )
@@ -409,7 +423,7 @@ def cluster_queries(
         ).view(num_heads, -1, head_dim)
     assert assignment is not None
     centroids_bf16 = (
-        centroids.to(torch.bfloat16).reshape(-1, head_dim).contiguous()
+        centroids.to(queries.dtype).reshape(-1, head_dim).contiguous()
     )
     return assignment, centroids_bf16, centroids
 
@@ -697,7 +711,9 @@ def build_sparse_plan(
         ),
     )
     blocks = triton.cdiv(num_candidates, MEASURE_KEY_BLOCK)
-    programs = PROGRAMS_PER_SM * _multiprocessor_count(keys.device.index or 0)
+    programs = PROGRAMS_PER_SM * _multiprocessor_count(
+        keys.device.type, keys.device.index or 0
+    )
     programs_per_split = num_heads * triton.cdiv(num_clusters, ROW_BLOCK)
     splits = max(
         1,
@@ -749,7 +765,7 @@ def build_sparse_plan(
         BLOCK_KEYS=MEASURE_KEY_BLOCK,
         D=head_dim,
         num_warps=NUM_WARPS,
-        num_stages=3,
+        num_stages=_triton_stages(keys.device, 3),
     )
 
     scale = (
@@ -1135,14 +1151,14 @@ def _select_sampled_tiling(
 ) -> tuple[int, int, int, int]:
     avg_queries = m_queries / max(1, num_clusters)
     if avg_queries < 80.0:
-        return 64, 128, 4, 2
+        return 64, 128, 4, _triton_stages(device, 2)
     if (
-        device.type == "cuda"
+        is_nvidia_cuda_device(device)
         and avg_queries >= 220.0
         and _is_low_bandwidth_gpu(0 if device.index is None else device.index)
     ):
         return 256, 64, 8, 3
-    return 128, 64, 4, 3
+    return 128, 64, 4, _triton_stages(device, 3)
 
 
 def attend_with_plan(
@@ -1183,7 +1199,7 @@ def attend_with_plan(
         BLOCK_KEYS=EXACT_KEY_BLOCK,
         D=head_dim,
         num_warps=NUM_WARPS,
-        num_stages=EXACT_STAGES,
+        num_stages=_triton_stages(queries.device, EXACT_STAGES),
     )
 
     q_tile, bk, warps, stages = _select_sampled_tiling(

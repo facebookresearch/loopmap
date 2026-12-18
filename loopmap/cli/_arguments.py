@@ -53,6 +53,15 @@ def resolve_cli_memory_option(
 def validate_device(device: str) -> str:
     import torch
 
+    if isinstance(device, str) and device.strip().lower() == "mlx":
+        from loopmap.mlx import mlx_is_available
+
+        if not mlx_is_available():
+            raise ValueError(
+                "device='mlx' requires Apple Silicon MLX "
+                "(`python -m pip install 'loopmap[mlx]'`)"
+            )
+        return "mlx"
     try:
         torch.device(device)
     except (RuntimeError, TypeError, ValueError) as error:
@@ -63,16 +72,22 @@ def validate_device(device: str) -> str:
 def validate_num_gpus(num_gpus: int, device: str) -> None:
     import torch
 
+    from loopmap.models._device import device_count, device_is_available
+
     if num_gpus == 1:
         return
-    if torch.device(device).type != "cuda":
-        raise ValueError("--num-gpus > 1 requires --device cuda")
-    if not torch.cuda.is_available():
-        raise ValueError("--num-gpus > 1 requires available CUDA GPUs")
-    available = torch.cuda.device_count()
+    if isinstance(device, str) and device.strip().lower() == "mlx":
+        raise ValueError("--num-gpus > 1 requires --device cuda or xpu")
+    dev_type = torch.device(device).type
+    if dev_type not in ("cuda", "xpu"):
+        raise ValueError("--num-gpus > 1 requires --device cuda or xpu")
+    label = "CUDA" if dev_type == "cuda" else "Intel XPU"
+    if not device_is_available(dev_type):
+        raise ValueError(f"--num-gpus > 1 requires available {label} GPUs")
+    available = device_count(dev_type)
     if available < num_gpus:
         raise ValueError(
-            f"--num-gpus {num_gpus} requested, but only {available} CUDA "
+            f"--num-gpus {num_gpus} requested, but only {available} {label} "
             "device(s) are visible"
         )
 
