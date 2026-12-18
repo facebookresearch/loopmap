@@ -1,6 +1,6 @@
 # LoopMap Demos and CLI Tools
 
-Detailed usage for the interactive Gradio demo, command-line inference tools, COLMAP binary export, and offline keyframe SLAM. All commands assume LoopMap is installed in your environment (see the [root README](../README.md#installation)).
+Detailed usage for the interactive Gradio demo, command-line inference tools, Rerun replay, COLMAP binary export, and offline keyframe SLAM. All commands assume LoopMap is installed in your environment (see the [root README](../README.md#installation)).
 
 ## Interactive demo (Gradio)
 
@@ -52,6 +52,42 @@ Load the NPZ with `numpy.load(path, allow_pickle=False)`. Every array shares the
 - `frames`: Unicode string array of image basenames or generated video frame labels such as `000010.png` (zero-based source frame index, not a permanent file)
 
 PLY exports use binary little-endian XYZ + RGB and keep all finite points.
+
+## Rerun replay
+
+Use [Rerun](https://rerun.io/) to inspect a saved reconstruction. Scrub the
+`replay` timeline to move the camera through the colored point cloud while
+the RGB and relative depth panels show the corresponding view. The camera
+path connects the views in input order.
+
+The exporter runs on CPU and needs no checkpoint. From the repository
+root, use either saved output from the CLI examples above.
+
+```bash
+python -m pip install -e ".[rerun]"
+
+# Demo directory with batch timings
+python demo/demo_rerun.py out/ scene.rrd
+rerun scene.rrd
+
+# Standalone pass from loopmap-infer or loopmap-demo
+python demo/demo_rerun.py video.npz video.rrd
+rerun video.rrd
+```
+
+A demo directory supplies `K_stop.npz` and `summary.json`. The timing strip
+shows the time for the full model call, including any extra decodes, and
+throughput in views per second. Rerun also stores the numeric values under
+`/measurements`. A standalone NPZ omits these timings.
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `--replay-seconds` | 20 | Space views evenly over this duration, independently of inference time. |
+| `--max-points` | 2,000,000 | Limit the number of points in the cloud. |
+| `--max-depth` | No limit | Hide points beyond this relative depth. |
+
+Both filters leave the depth panel unchanged. Choose a new filename for
+each self-contained `.rrd` recording.
 
 ## COLMAP binary export
 

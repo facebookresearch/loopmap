@@ -197,6 +197,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for the full 1–2,000-frame tables
   python -m pip install -e ".[demo]"
   python demo/demo_gradio.py --checkpoint loopmap.safetensors --port 7860
   ```
+- **[Rerun replay](demo/README.md#rerun-replay)** lets you scrub through a saved reconstruction with synchronized RGB, depth and camera poses. Export a demo directory or a single NPZ pass.
 - **Command line:** `loopmap-demo` (multi-pass NPZ + PLY), `loopmap-infer` (images or video to NPZ/PLY), `loopmap-export-colmap` (COLMAP binary ZIP), and `python demo/demo_slam.py` (offline keyframe SLAM).
 
 See [demo/README.md](demo/README.md) for full usage, options, NPZ/PLY/COLMAP export formats, and keyframe SLAM details.
