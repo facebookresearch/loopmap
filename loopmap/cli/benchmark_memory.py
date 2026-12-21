@@ -41,9 +41,70 @@ from loopmap.models._device import (
     device_synchronize,
     oom_error_types,
 )
+from loopmap.models.accelerated import AcceleratedInference
+from loopmap.models.memory_efficient_inference import MemoryEfficientInference
 from loopmap.sequence_parallel import ParallelLoopMapper
 
 GIB = 1024**3
+
+
+def _initialize_device(
+    parser: argparse.ArgumentParser,
+    dev_str: str,
+    torch_dev: torch.device | None,
+    *,
+    tf32: bool,
+) -> None:
+    if torch_dev is not None and not device_is_available(torch_dev.type):
+        parser.error(f"requested device {dev_str!r} is not available")
+    if torch_dev is not None and torch_dev.type == "cuda":
+        if tf32:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+        torch.cuda.init()
+        device_reset_peak_memory_stats(torch_dev)
+    elif torch_dev is not None:
+        device_reset_peak_memory_stats(torch_dev)
+    else:
+        import mlx.core as mx
+
+        mx.reset_peak_memory()
+
+
+def _runtime_fields(
+    args: argparse.Namespace,
+    local_frames: int,
+    is_mlx: bool,
+    torch_dev: torch.device | None,
+    acc_cfg: AcceleratedInference | None,
+    mem_cfg: MemoryEfficientInference | None,
+) -> dict[str, str | bool | dict[str, bool]]:
+    return {
+        "accelerate": acc_cfg.preset if acc_cfg is not None else "off",
+        "accelerate_backend": (
+            "mlx"
+            if is_mlx and acc_cfg is not None
+            else (acc_cfg.backend if acc_cfg is not None else "off")
+        ),
+        "memory_efficient": mem_cfg is not None,
+        "quantize_weights": bool(
+            mem_cfg is not None and mem_cfg.quantize_weights
+        ),
+        "offload": (
+            mem_cfg is not None
+            and mem_cfg.offloads(
+                local_frames * (args.height // 16) * (args.width // 16)
+            )
+        ),
+        "tf32": (
+            {
+                "matmul": bool(torch.backends.cuda.matmul.allow_tf32),
+                "cudnn": bool(torch.backends.cudnn.allow_tf32),
+            }
+            if torch_dev is not None and torch_dev.type == "cuda"
+            else {"matmul": False, "cudnn": False}
+        ),
+    }
 
 
 def _mlx_memory_stats() -> tuple[float, float, float]:
@@ -91,20 +152,7 @@ def main() -> None:
 
     is_mlx = dev_str == "mlx"
     torch_dev = None if is_mlx else torch.device(dev_str)
-    if torch_dev is not None and not device_is_available(torch_dev.type):
-        parser.error(f"requested device {dev_str!r} is not available")
-    if torch_dev is not None and torch_dev.type == "cuda":
-        if args.tf32:
-            torch.backends.cuda.matmul.allow_tf32 = True
-            torch.backends.cudnn.allow_tf32 = True
-        torch.cuda.init()
-        device_reset_peak_memory_stats(torch_dev)
-    elif torch_dev is not None:
-        device_reset_peak_memory_stats(torch_dev)
-    else:
-        import mlx.core as mx
-
-        mx.reset_peak_memory()
+    _initialize_device(parser, dev_str, torch_dev, tf32=args.tf32)
 
     mem_opt = resolve_cli_memory_option(args)
     with ExitStack() as stack:
@@ -182,29 +230,8 @@ def main() -> None:
                 "iterations": args.iterations,
                 "num_gpus": args.num_gpus,
                 "device": dev_str,
-                "accelerate": acc_cfg.preset if acc_cfg is not None else "off",
-                "accelerate_backend": (
-                    "mlx"
-                    if is_mlx and acc_cfg is not None
-                    else (acc_cfg.backend if acc_cfg is not None else "off")
-                ),
-                "memory_efficient": mem_cfg is not None,
-                "quantize_weights": bool(
-                    mem_cfg is not None and mem_cfg.quantize_weights
-                ),
-                "offload": (
-                    mem_cfg is not None
-                    and mem_cfg.offloads(
-                        local_frames * (args.height // 16) * (args.width // 16)
-                    )
-                ),
-                "tf32": (
-                    {
-                        "matmul": bool(torch.backends.cuda.matmul.allow_tf32),
-                        "cudnn": bool(torch.backends.cudnn.allow_tf32),
-                    }
-                    if torch_dev is not None and torch_dev.type == "cuda"
-                    else {"matmul": False, "cudnn": False}
+                **_runtime_fields(
+                    args, local_frames, is_mlx, torch_dev, acc_cfg, mem_cfg
                 ),
                 "gpu": hw_name,
                 "weights_gib": round(weights_gib, 2),
