@@ -423,27 +423,7 @@ def resolve_accelerated(
     if options is False or options == "off":
         return None
     if options == "auto":
-        if not is_accelerator_device(device):
-            return None
-        if device.type == "cuda" and not torch.cuda.is_available():
-            return None
-        if device.type == "xpu" and not is_xpu_available():
-            return None
-        if (
-            _device_supports_triton_backend(device)
-            and triton_is_usable(device)
-            and _model_dimension_issue(model) is None
-        ):
-            return replace(
-                AcceleratedInference.from_preset("balanced"),  # type: ignore[arg-type]
-                backend="triton",
-            )
-        if _model_basic_issue(model) is not None:
-            return None
-        return replace(
-            AcceleratedInference.from_preset("balanced"),  # type: ignore[arg-type]
-            backend="pytorch",
-        )
+        return _resolve_auto_accelerated(model=model, device=device)
 
     if isinstance(options, AcceleratedInference):
         resolved = options
@@ -484,42 +464,73 @@ def resolve_accelerated(
         )
 
     if resolved.backend == "triton":
-        if not _device_supports_triton_backend(device):
-            if device.type == "cuda":
-                info = _cuda_device_capability_and_name(device)
-                gpu_desc = (
-                    f"{info[1]!r} (compute capability "
-                    f"{info[0][0]}.{info[0][1]})"
-                    if info is not None
-                    else str(device)
-                )
-                raise ValueError(
-                    f"{preset_label} with backend='triton' requires an SM 7.0+ "
-                    f"CUDA, ROCm, or XPU GPU, but {device} is {gpu_desc}. "
-                    "Use backend='pytorch' or accelerate='auto'."
-                )
-            raise RuntimeError(
-                f"{preset_label} with backend='triton' requires a CUDA, ROCm, "
-                f"or XPU GPU, but device is {str(device)!r}. "
-                "Use backend='pytorch' or accelerate='auto'."
-            )
-        if not triton_is_usable(device):
-            raise RuntimeError(
-                f"{preset_label} with backend='triton' requires a working "
-                f"Triton toolchain on {device}, but Triton is missing or "
-                "could not compile/launch. Use backend='pytorch' or "
-                "accelerate='auto'."
-            )
-        dim_issue = _model_dimension_issue(model)
-        if dim_issue is not None:
-            raise ValueError(
-                f"{preset_label} with backend='triton' does not support this "
-                f"model architecture ({dim_issue}). Use backend='pytorch' or "
-                "accelerate='off' (CLI: --accelerate off)."
-            )
+        _validate_explicit_triton(preset_label, model=model, device=device)
         return resolved
 
     chosen = select_accelerated_backend(resolved, model=model, device=device)
     if resolved.backend == "auto":
         return replace(resolved, backend=chosen)
     return resolved
+
+
+def _resolve_auto_accelerated(
+    *, model: nn.Module, device: torch.device
+) -> AcceleratedInference | None:
+    if not is_accelerator_device(device):
+        return None
+    if device.type == "cuda" and not torch.cuda.is_available():
+        return None
+    if device.type == "xpu" and not is_xpu_available():
+        return None
+    if (
+        _device_supports_triton_backend(device)
+        and triton_is_usable(device)
+        and _model_dimension_issue(model) is None
+    ):
+        return replace(
+            AcceleratedInference.from_preset("balanced"),  # type: ignore[arg-type]
+            backend="triton",
+        )
+    if _model_basic_issue(model) is not None:
+        return None
+    return replace(
+        AcceleratedInference.from_preset("balanced"),  # type: ignore[arg-type]
+        backend="pytorch",
+    )
+
+
+def _validate_explicit_triton(
+    preset_label: str, *, model: nn.Module, device: torch.device
+) -> None:
+    if not _device_supports_triton_backend(device):
+        if device.type == "cuda":
+            info = _cuda_device_capability_and_name(device)
+            gpu_desc = (
+                f"{info[1]!r} (compute capability {info[0][0]}.{info[0][1]})"
+                if info is not None
+                else str(device)
+            )
+            raise ValueError(
+                f"{preset_label} with backend='triton' requires an SM 7.0+ "
+                f"CUDA, ROCm, or XPU GPU, but {device} is {gpu_desc}. "
+                "Use backend='pytorch' or accelerate='auto'."
+            )
+        raise RuntimeError(
+            f"{preset_label} with backend='triton' requires a CUDA, ROCm, "
+            f"or XPU GPU, but device is {str(device)!r}. "
+            "Use backend='pytorch' or accelerate='auto'."
+        )
+    if not triton_is_usable(device):
+        raise RuntimeError(
+            f"{preset_label} with backend='triton' requires a working "
+            f"Triton toolchain on {device}, but Triton is missing or "
+            "could not compile/launch. Use backend='pytorch' or "
+            "accelerate='auto'."
+        )
+    dim_issue = _model_dimension_issue(model)
+    if dim_issue is not None:
+        raise ValueError(
+            f"{preset_label} with backend='triton' does not support this "
+            f"model architecture ({dim_issue}). Use backend='pytorch' or "
+            "accelerate='off' (CLI: --accelerate off)."
+        )
