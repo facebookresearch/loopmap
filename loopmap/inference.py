@@ -619,95 +619,22 @@ class LoopMapper:
         previous_acc = getattr(self.model, "accelerated_inference", None)
         model_is_w8 = has_w8a16_weights(self.model)
 
-        if sequence_parallel and (
-            memory_efficient is False or memory_efficient == "off"
-        ):
-            raise ValueError(
-                "sequence_parallel=True requires memory_efficient to be "
-                "enabled."
-            )
-        explicit_qw: bool | None = None
-        if isinstance(memory_efficient, MemoryEfficientInference):
-            explicit_qw = memory_efficient.quantize_weights
-        elif (
-            isinstance(memory_efficient, Mapping)
-            and "quantize_weights" in memory_efficient
-        ):
-            qw_val = memory_efficient["quantize_weights"]
-            if not isinstance(qw_val, bool):
-                raise ValueError(
-                    "memory_efficient.quantize_weights must be a bool, "
-                    f"got {qw_val!r}."
-                )
-            explicit_qw = qw_val
-
-        if explicit_qw is False and model_is_w8:
-            raise ValueError(
-                "Trunk weights were quantized to INT8 (W8A16) when this "
-                "LoopMapper was initialized; construct a new LoopMapper with "
-                "memory_efficient={'quantize_weights': False} or "
-                "memory_efficient='off' for unquantized FP32 weights."
-            )
-        if (
-            isinstance(memory_efficient, Mapping)
-            and explicit_qw is True
-            and not model_is_w8
-            and is_accelerator_device(self.device)
-        ):
-            raise ValueError(
-                "Cannot quantize trunk weights to W8A16 in a per-call "
-                "override; construct LoopMapper with memory_efficient='auto' "
-                "to enable W8A16 at initialization."
-            )
+        self._validate_loop_memory_override(
+            memory_efficient,
+            model_is_w8=model_is_w8,
+            sequence_parallel=sequence_parallel,
+        )
 
         try:
-            if (
-                resume is not None
-                and accelerate is None
-                and memory_efficient is None
-                and not sequence_parallel
-            ):
-                active_acc = resume._resolved_accelerated
-                active_mem = resume._resolved_memory_efficient
-            elif accelerate is None and memory_efficient is None:
-                active_acc = previous_acc
-                active_mem = previous_me
-                if sequence_parallel and active_mem is None:
-                    if (
-                        self._memory_option is False
-                        or self._memory_option == "off"
-                    ):
-                        raise ValueError(
-                            "sequence_parallel=True requires memory_efficient "
-                            "to be enabled."
-                        )
-                    active_mem = (
-                        default_memory_for_accelerated(active_acc, self.device)
-                        if active_acc is not None
-                        else MemoryEfficientInference.from_preset("on")
-                    )
-            else:
-                eff_acc_opt = (
-                    self._accelerate_option
-                    if accelerate is None
-                    else accelerate
-                )
-                eff_mem_opt = (
-                    self._memory_option
-                    if memory_efficient is None
-                    else memory_efficient
-                )
-                active_acc, active_mem = self._resolve_schedules(
-                    accelerate=eff_acc_opt,
-                    memory_efficient=eff_mem_opt,
-                    sequence_parallel=sequence_parallel,
-                )
-
-            if (
-                active_mem is not None
-                and active_mem.quantize_weights != model_is_w8
-            ):
-                active_mem = replace(active_mem, quantize_weights=model_is_w8)
+            active_acc, active_mem = self._resolve_loop_schedules(
+                accelerate=accelerate,
+                memory_efficient=memory_efficient,
+                resume=resume,
+                sequence_parallel=sequence_parallel,
+                previous_acc=previous_acc,
+                previous_me=previous_me,
+                model_is_w8=model_is_w8,
+            )
 
             self.model.accelerated_inference = active_acc
             self.model.memory_efficient_inference = active_mem
@@ -777,6 +704,110 @@ class LoopMapper:
             self.model.sequence_parallel_inference = previous_sp
             self.model.memory_efficient_inference = previous_me
             self.model.accelerated_inference = previous_acc
+
+    def _validate_loop_memory_override(
+        self,
+        memory_efficient: MemoryOptions | None,
+        *,
+        model_is_w8: bool,
+        sequence_parallel: bool,
+    ) -> None:
+        if sequence_parallel and (
+            memory_efficient is False or memory_efficient == "off"
+        ):
+            raise ValueError(
+                "sequence_parallel=True requires memory_efficient to be "
+                "enabled."
+            )
+        explicit_qw: bool | None = None
+        if isinstance(memory_efficient, MemoryEfficientInference):
+            explicit_qw = memory_efficient.quantize_weights
+        elif (
+            isinstance(memory_efficient, Mapping)
+            and "quantize_weights" in memory_efficient
+        ):
+            qw_val = memory_efficient["quantize_weights"]
+            if not isinstance(qw_val, bool):
+                raise ValueError(
+                    "memory_efficient.quantize_weights must be a bool, "
+                    f"got {qw_val!r}."
+                )
+            explicit_qw = qw_val
+
+        if explicit_qw is False and model_is_w8:
+            raise ValueError(
+                "Trunk weights were quantized to INT8 (W8A16) when this "
+                "LoopMapper was initialized; construct a new LoopMapper with "
+                "memory_efficient={'quantize_weights': False} or "
+                "memory_efficient='off' for unquantized FP32 weights."
+            )
+        if (
+            isinstance(memory_efficient, Mapping)
+            and explicit_qw is True
+            and not model_is_w8
+            and is_accelerator_device(self.device)
+        ):
+            raise ValueError(
+                "Cannot quantize trunk weights to W8A16 in a per-call "
+                "override; construct LoopMapper with memory_efficient='auto' "
+                "to enable W8A16 at initialization."
+            )
+
+    def _resolve_loop_schedules(
+        self,
+        *,
+        accelerate: AccelerateOptions | None,
+        memory_efficient: MemoryOptions | None,
+        resume: LoopState | None,
+        sequence_parallel: bool,
+        previous_acc: AcceleratedInference | None,
+        previous_me: MemoryEfficientInference | None,
+        model_is_w8: bool,
+    ) -> tuple[AcceleratedInference | None, MemoryEfficientInference | None]:
+        if (
+            resume is not None
+            and accelerate is None
+            and memory_efficient is None
+            and not sequence_parallel
+        ):
+            active_acc = resume._resolved_accelerated
+            active_mem = resume._resolved_memory_efficient
+        elif accelerate is None and memory_efficient is None:
+            active_acc = previous_acc
+            active_mem = previous_me
+            if sequence_parallel and active_mem is None:
+                if self._memory_option is False or self._memory_option == "off":
+                    raise ValueError(
+                        "sequence_parallel=True requires memory_efficient "
+                        "to be enabled."
+                    )
+                active_mem = (
+                    default_memory_for_accelerated(active_acc, self.device)
+                    if active_acc is not None
+                    else MemoryEfficientInference.from_preset("on")
+                )
+        else:
+            eff_acc_opt = (
+                self._accelerate_option if accelerate is None else accelerate
+            )
+            eff_mem_opt = (
+                self._memory_option
+                if memory_efficient is None
+                else memory_efficient
+            )
+            active_acc, active_mem = self._resolve_schedules(
+                accelerate=eff_acc_opt,
+                memory_efficient=eff_mem_opt,
+                sequence_parallel=sequence_parallel,
+            )
+
+        if (
+            active_mem is not None
+            and active_mem.quantize_weights != model_is_w8
+        ):
+            active_mem = replace(active_mem, quantize_weights=model_is_w8)
+
+        return active_acc, active_mem
 
     def _resumable_loop(
         self,
