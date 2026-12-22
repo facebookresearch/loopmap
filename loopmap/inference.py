@@ -820,37 +820,15 @@ class LoopMapper:
     ) -> LoopResult:
         """Retain the state of the same inference schedule for one sequence."""
         settings = self._state_settings()
-        if resume is None:
-            images = _validate_images(images)
-            config = _stopping_config(adaptive_stopping, max_steps)
-            first_step = 1
-        else:
-            if images is not None:
-                raise ValueError("pass either images or resume, not both")
-            if resume._owner is not self._state_owner:
-                raise ValueError(
-                    "resume state belongs to a different LoopMapper"
-                )
-            if resume._settings != settings:
-                raise ValueError("a resumed loop keeps its inference settings")
-            if max_steps is None:
-                raise ValueError("max_steps is required when resuming a loop")
-            max_steps = positive_int(max_steps, "max_steps")
-            if max_steps <= resume.steps_done:
-                raise ValueError(
-                    f"max_steps ({max_steps}) must exceed the passes already "
-                    f"run ({resume.steps_done})"
-                )
-            config = replace(resume.stopping.config, max_steps=max_steps)
-            if (
-                adaptive_stopping is not None
-                and _stopping_config(adaptive_stopping, max_steps) != config
-            ):
-                raise ValueError("a resumed loop keeps its stopping rule")
-            first_step = resume.steps_done + 1
-        max_steps = config.max_steps
-        decode = validated_decode_steps(
-            decode_steps or (), max_steps, first_step=first_step
+        images, config, first_step, max_steps, decode = (
+            self._validate_resumable_request(
+                images,
+                max_steps=max_steps,
+                decode_steps=decode_steps,
+                adaptive_stopping=adaptive_stopping,
+                resume=resume,
+                settings=settings,
+            )
         )
         decode_set = set(decode)
 
@@ -955,3 +933,49 @@ class LoopMapper:
             state.stopping.signal_history()[:, 0].tolist(),
             state,
         )
+
+    def _validate_resumable_request(
+        self,
+        images: Tensor | None,
+        *,
+        max_steps: int | None,
+        decode_steps: Sequence[int] | None,
+        adaptive_stopping: StoppingOptions | None,
+        resume: LoopState | None,
+        settings: tuple[object, ...],
+    ) -> tuple[
+        Tensor | None, AdaptiveStoppingConfig, int, int, tuple[int, ...]
+    ]:
+        if resume is None:
+            images = _validate_images(images)
+            config = _stopping_config(adaptive_stopping, max_steps)
+            first_step = 1
+        else:
+            if images is not None:
+                raise ValueError("pass either images or resume, not both")
+            if resume._owner is not self._state_owner:
+                raise ValueError(
+                    "resume state belongs to a different LoopMapper"
+                )
+            if resume._settings != settings:
+                raise ValueError("a resumed loop keeps its inference settings")
+            if max_steps is None:
+                raise ValueError("max_steps is required when resuming a loop")
+            max_steps = positive_int(max_steps, "max_steps")
+            if max_steps <= resume.steps_done:
+                raise ValueError(
+                    f"max_steps ({max_steps}) must exceed the passes already "
+                    f"run ({resume.steps_done})"
+                )
+            config = replace(resume.stopping.config, max_steps=max_steps)
+            if (
+                adaptive_stopping is not None
+                and _stopping_config(adaptive_stopping, max_steps) != config
+            ):
+                raise ValueError("a resumed loop keeps its stopping rule")
+            first_step = resume.steps_done + 1
+        max_steps = config.max_steps
+        decode = validated_decode_steps(
+            decode_steps or (), max_steps, first_step=first_step
+        )
+        return images, config, first_step, max_steps, decode
