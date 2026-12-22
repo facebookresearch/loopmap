@@ -70,7 +70,7 @@ def video_frames(video: Path, every: int, directory: Path) -> list[Path]:
         capture.release()
 
 
-def main() -> None:
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -117,36 +117,41 @@ def main() -> None:
         help="sequence-parallel GPUs on this host (default: 1)",
     )
     add_schedule_arguments(parser)
+    return parser
+
+
+def _output_paths(args: argparse.Namespace) -> tuple[Path, set[Path]]:
+    source = args.images
+    output = args.output
+    if not output.name or output.is_dir():
+        raise ValueError(f"output is not a regular file: {output}")
+    if not output.suffix:
+        output = output.with_suffix(".npz")
+    elif output.suffix.lower() != ".npz":
+        raise ValueError("--output must end in .npz (or omit the extension)")
+    if not source.is_dir() and not source.is_file():
+        raise ValueError(f"image directory or video file not found: {source}")
+    output_file(output)
+    if args.ply:
+        output_file(args.ply)
+    destinations = [output, *([args.ply] if args.ply else [])]
+    resolved = {path.resolve() for path in destinations}
+    if len(resolved) != len(destinations):
+        raise ValueError("--output and --ply must be different files")
+    if resolved & {source.resolve(), args.checkpoint.resolve()}:
+        raise ValueError("outputs must not overwrite the input or checkpoint")
+    return output, resolved
+
+
+def main() -> None:
+    parser = _parser()
     args = parser.parse_args()
 
     source = args.images
-    output = args.output
     try:
         validate_device(args.device)
         validate_num_gpus(args.num_gpus, args.device)
-        if not output.name or output.is_dir():
-            raise ValueError(f"output is not a regular file: {output}")
-        if not output.suffix:
-            output = output.with_suffix(".npz")
-        elif output.suffix.lower() != ".npz":
-            raise ValueError(
-                "--output must end in .npz (or omit the extension)"
-            )
-        if not source.is_dir() and not source.is_file():
-            raise ValueError(
-                f"image directory or video file not found: {source}"
-            )
-        output_file(output)
-        if args.ply:
-            output_file(args.ply)
-        destinations = [output, *([args.ply] if args.ply else [])]
-        resolved = {path.resolve() for path in destinations}
-        if len(resolved) != len(destinations):
-            raise ValueError("--output and --ply must be different files")
-        if resolved & {source.resolve(), args.checkpoint.resolve()}:
-            raise ValueError(
-                "outputs must not overwrite the input or checkpoint"
-            )
+        output, resolved = _output_paths(args)
         with tempfile.TemporaryDirectory() as temporary:
             paths = (
                 image_paths(source)
