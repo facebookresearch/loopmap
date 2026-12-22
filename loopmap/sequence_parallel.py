@@ -578,47 +578,8 @@ class ParallelLoopMapper:
             active_acc = self.accelerated
             active_me = self.memory_efficient
             if accelerate is not None or memory_efficient is not None:
-                if isinstance(memory_efficient, MemoryEfficientInference):
-                    req_qw = memory_efficient.quantize_weights
-                elif (
-                    isinstance(memory_efficient, Mapping)
-                    and "quantize_weights" in memory_efficient
-                ):
-                    req_qw = memory_efficient["quantize_weights"]
-                else:
-                    req_qw = None
-                if (
-                    req_qw is not None
-                    and req_qw != self.memory_efficient.quantize_weights
-                ):
-                    raise ValueError(
-                        "Cannot change quantize_weights in a per-call override "
-                        "on ParallelLoopMapper; recreate it with the desired "
-                        "memory_efficient setting."
-                    )
-                eff_acc_opt = (
-                    self._accelerate_option
-                    if (accelerate is None or accelerate == "auto")
-                    and self._accelerate_option == "off"
-                    and accelerate == "auto"
-                    else (
-                        self._accelerate_option
-                        if accelerate is None
-                        else accelerate
-                    )
-                )
-                if eff_acc_opt not in ("auto", "off", False):
-                    for r in range(self.num_gpus):
-                        resolve_accelerated(
-                            eff_acc_opt,
-                            model=self._mapper.model,
-                            device=torch.device(self.device_type, r),
-                            sequence_parallel=True,
-                        )
-                eff_me_opt = (
-                    self._memory_option
-                    if memory_efficient is None
-                    else memory_efficient
+                eff_acc_opt, eff_me_opt = self._prepare_schedule_overrides(
+                    accelerate, memory_efficient
                 )
                 resolved_acc, resolved_me = self._mapper._resolve_schedules(
                     accelerate=eff_acc_opt,
@@ -725,6 +686,51 @@ class ParallelLoopMapper:
             except BaseException:
                 self._idle = False
                 raise
+
+    def _prepare_schedule_overrides(
+        self,
+        accelerate: AccelerateOptions | None,
+        memory_efficient: MemoryOptions | None,
+    ) -> tuple[AccelerateOptions, MemoryOptions]:
+        if isinstance(memory_efficient, MemoryEfficientInference):
+            req_qw = memory_efficient.quantize_weights
+        elif (
+            isinstance(memory_efficient, Mapping)
+            and "quantize_weights" in memory_efficient
+        ):
+            req_qw = memory_efficient["quantize_weights"]
+        else:
+            req_qw = None
+        if (
+            req_qw is not None
+            and req_qw != self.memory_efficient.quantize_weights
+        ):
+            raise ValueError(
+                "Cannot change quantize_weights in a per-call override "
+                "on ParallelLoopMapper; recreate it with the desired "
+                "memory_efficient setting."
+            )
+        eff_acc_opt = (
+            self._accelerate_option
+            if (accelerate is None or accelerate == "auto")
+            and self._accelerate_option == "off"
+            and accelerate == "auto"
+            else (self._accelerate_option if accelerate is None else accelerate)
+        )
+        if eff_acc_opt not in ("auto", "off", False):
+            for r in range(self.num_gpus):
+                resolve_accelerated(
+                    eff_acc_opt,
+                    model=self._mapper.model,
+                    device=torch.device(self.device_type, r),
+                    sequence_parallel=True,
+                )
+        eff_me_opt = (
+            self._memory_option
+            if memory_efficient is None
+            else memory_efficient
+        )
+        return eff_acc_opt, eff_me_opt
 
     def _terminate_workers(self) -> None:
         for worker in self._workers:
