@@ -343,30 +343,20 @@ def _make_generator(device: torch.device, seed: int) -> torch.Generator:
         return torch.Generator(device="cpu").manual_seed(seed)
 
 
-def _run_global_block_accelerated(
+def _try_run_dense_global_block(
     block: nn.Module,
     tokens_2d: Tensor,
-    chunk_tokens: int,
+    chunks: list[slice],
+    local_tokens: int,
+    channels: int,
     tokens_per_frame: int,
     patch_token_start: int,
-    layer_index: int,
     accel_config: AcceleratedInference,
-    session: AcceleratedSession,
     *,
-    use_triton: bool = True,
-    compute_dtype: torch.dtype = torch.bfloat16,
-    sequence_parallel: SequenceParallelInference | None = None,
-) -> None:
-    from . import sparse_ops
-
-    local_tokens, channels = tokens_2d.shape
-    num_heads = block.attn.num_heads
-    head_dim = channels // num_heads
-    chunks = [
-        slice(start, min(start + chunk_tokens, local_tokens))
-        for start in range(0, local_tokens, chunk_tokens)
-    ]
-
+    use_triton: bool,
+    compute_dtype: torch.dtype,
+    sequence_parallel: SequenceParallelInference | None,
+) -> bool:
     global_tokens = (
         sequence_parallel.global_view_count * tokens_per_frame
         if sequence_parallel is not None
@@ -431,6 +421,113 @@ def _run_global_block_accelerated(
                     free_vram_bytes=free_bytes,
                     compute_dtype=compute_dtype,
                 )
+        return True
+    return False
+
+
+def _project_local_sparse_qkv(
+    block: nn.Module,
+    tokens_2d: Tensor,
+    chunks: list[slice],
+    local_tokens: int,
+    num_heads: int,
+    head_dim: int,
+    key_pos: Tensor,
+    *,
+    use_triton: bool,
+    compute_dtype: torch.dtype,
+) -> tuple[Tensor, Tensor, Tensor]:
+    if use_triton:
+        from . import fused_ops
+
+        shape = (num_heads, local_tokens, head_dim)
+        queries = torch.empty(
+            shape, device=tokens_2d.device, dtype=compute_dtype
+        )
+        keys = torch.empty_like(queries)
+        values = torch.empty_like(queries)
+        strides = (0, local_tokens * head_dim, head_dim)
+        for chunk in chunks:
+            norm1_bf16 = fused_ops.layer_norm_to_bf16(
+                tokens_2d[chunk], block.norm1, compute_dtype
+            )
+            proj = fused_ops.linear_bf16(norm1_bf16, block.attn.qkv)
+            fused_ops.normalize_heads(
+                proj,
+                block.attn,
+                (queries, keys, values),
+                strides,
+                key_position=key_pos,
+                first_row=chunk.start,
+            )
+            del proj, norm1_bf16
+    else:
+        from . import pytorch_ops
+
+        queries, keys, values = pytorch_ops.project_qkv_for_sparse(
+            block,
+            tokens_2d,
+            chunks,
+            compute_dtype,
+            key_position=key_pos,
+        )
+    return queries, keys, values
+
+
+def _sparse_kmeans_init(
+    accel_config: AcceleratedInference,
+    session: AcceleratedSession,
+    layer_index: int,
+    km_iters: int,
+) -> tuple[Tensor | None, int]:
+    init_cents = None
+    if (
+        accel_config.warm_start_kmeans
+        and session.step >= 2
+        and layer_index in session.centroids
+    ):
+        init_cents = session.centroids[layer_index]
+        km_iters = 2 if session.step == 2 else 1
+    return init_cents, km_iters
+
+
+def _run_global_block_accelerated(
+    block: nn.Module,
+    tokens_2d: Tensor,
+    chunk_tokens: int,
+    tokens_per_frame: int,
+    patch_token_start: int,
+    layer_index: int,
+    accel_config: AcceleratedInference,
+    session: AcceleratedSession,
+    *,
+    use_triton: bool = True,
+    compute_dtype: torch.dtype = torch.bfloat16,
+    sequence_parallel: SequenceParallelInference | None = None,
+) -> None:
+    from . import sparse_ops
+
+    local_tokens, channels = tokens_2d.shape
+    num_heads = block.attn.num_heads
+    head_dim = channels // num_heads
+    chunks = [
+        slice(start, min(start + chunk_tokens, local_tokens))
+        for start in range(0, local_tokens, chunk_tokens)
+    ]
+
+    if _try_run_dense_global_block(
+        block,
+        tokens_2d,
+        chunks,
+        local_tokens,
+        channels,
+        tokens_per_frame,
+        patch_token_start,
+        accel_config,
+        use_triton=use_triton,
+        compute_dtype=compute_dtype,
+        sequence_parallel=sequence_parallel,
+    ):
         return
 
     if sequence_parallel is not None:
@@ -454,54 +551,25 @@ def _run_global_block_accelerated(
             local_tokens, tokens_per_frame, patch_token_start, tokens_2d.device
         )
         exact_end = local_tokens
-        if use_triton:
-            from . import fused_ops
-
-            shape = (num_heads, local_tokens, head_dim)
-            queries = torch.empty(
-                shape, device=tokens_2d.device, dtype=compute_dtype
-            )
-            keys = torch.empty_like(queries)
-            values = torch.empty_like(queries)
-            strides = (0, local_tokens * head_dim, head_dim)
-            for chunk in chunks:
-                norm1_bf16 = fused_ops.layer_norm_to_bf16(
-                    tokens_2d[chunk], block.norm1, compute_dtype
-                )
-                proj = fused_ops.linear_bf16(norm1_bf16, block.attn.qkv)
-                fused_ops.normalize_heads(
-                    proj,
-                    block.attn,
-                    (queries, keys, values),
-                    strides,
-                    key_position=key_pos,
-                    first_row=chunk.start,
-                )
-                del proj, norm1_bf16
-        else:
-            from . import pytorch_ops
-
-            queries, keys, values = pytorch_ops.project_qkv_for_sparse(
-                block,
-                tokens_2d,
-                chunks,
-                compute_dtype,
-                key_position=key_pos,
-            )
+        queries, keys, values = _project_local_sparse_qkv(
+            block,
+            tokens_2d,
+            chunks,
+            local_tokens,
+            num_heads,
+            head_dim,
+            key_pos,
+            use_triton=use_triton,
+            compute_dtype=compute_dtype,
+        )
         rank_seed = accel_config.seed + layer_index
 
     eff_budget = accel_config.budget * exact_end / num_candidates
     generator = _make_generator(tokens_2d.device, rank_seed)
 
-    init_cents = None
-    km_iters = sparse_ops.KMEANS_ITERATIONS
-    if (
-        accel_config.warm_start_kmeans
-        and session.step >= 2
-        and layer_index in session.centroids
-    ):
-        init_cents = session.centroids[layer_index]
-        km_iters = 2 if session.step == 2 else 1
+    init_cents, km_iters = _sparse_kmeans_init(
+        accel_config, session, layer_index, sparse_ops.KMEANS_ITERATIONS
+    )
 
     if use_triton:
         from . import fused_ops
