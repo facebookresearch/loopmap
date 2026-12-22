@@ -109,6 +109,73 @@ def _serialize_option(option: Any) -> Any:
     return option
 
 
+def _resolve_parallel_device_type(
+    device_type: str | None, num_gpus: int
+) -> str:
+    if device_type is None:
+        if torch.cuda.is_available():
+            device_type = "cuda"
+        elif is_xpu_available():
+            device_type = "xpu"
+        else:
+            device_type = "cuda"
+    device_type = device_type.split(":", 1)[0].strip().lower()
+    if device_type not in ("cuda", "xpu"):
+        raise ValueError(
+            f"ParallelLoopMapper requires 'cuda' or 'xpu' devices, "
+            f"got {device_type!r}."
+        )
+    if not device_is_available(device_type):
+        label = "CUDA" if device_type == "cuda" else "Intel XPU"
+        raise RuntimeError(f"ParallelLoopMapper requires {label} GPUs.")
+    available = device_count(device_type)
+    if available < num_gpus:
+        label = "CUDA" if device_type == "cuda" else "XPU"
+        raise ValueError(
+            f"requested num_gpus={num_gpus}, but only {available} {label} "
+            "device(s) are visible."
+        )
+    return device_type
+
+
+def _resolve_worker_acceleration(
+    accelerate: AccelerateOptions, device_type: str, num_gpus: int
+) -> AccelerateOptions:
+    eff_acc_opt: AccelerateOptions = accelerate
+    if accelerate == "auto":
+        all_triton = all(
+            _device_supports_triton_backend(torch.device(device_type, r))
+            and triton_is_usable(torch.device(device_type, r))
+            for r in range(num_gpus)
+        )
+        if not all_triton:
+            eff_acc_opt = dataclasses.replace(
+                AcceleratedInference.from_preset(  # type: ignore[arg-type]
+                    "balanced",
+                ),
+                backend="pytorch",
+            )
+    else:
+        from types import SimpleNamespace
+
+        probe_model = SimpleNamespace(
+            embed_dim=1024,
+            aggregator=SimpleNamespace(
+                inter_frame_blocks=(
+                    SimpleNamespace(attn=SimpleNamespace(num_heads=16)),
+                )
+            ),
+        )
+        for r in range(num_gpus):
+            resolve_accelerated(
+                accelerate,
+                model=probe_model,  # type: ignore[arg-type]
+                device=torch.device(device_type, r),
+                sequence_parallel=True,
+            )
+    return eff_acc_opt
+
+
 def _run_worker(spec_path: Path) -> None:
     _set_pdeathsig()
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
@@ -231,29 +298,7 @@ class ParallelLoopMapper:
         if num_gpus < 2:
             raise ValueError("num_gpus must be at least 2.")
         timeout_s = positive_int(timeout_s, "timeout_s")
-        if device_type is None:
-            if torch.cuda.is_available():
-                device_type = "cuda"
-            elif is_xpu_available():
-                device_type = "xpu"
-            else:
-                device_type = "cuda"
-        device_type = device_type.split(":", 1)[0].strip().lower()
-        if device_type not in ("cuda", "xpu"):
-            raise ValueError(
-                f"ParallelLoopMapper requires 'cuda' or 'xpu' devices, "
-                f"got {device_type!r}."
-            )
-        if not device_is_available(device_type):
-            label = "CUDA" if device_type == "cuda" else "Intel XPU"
-            raise RuntimeError(f"ParallelLoopMapper requires {label} GPUs.")
-        available = device_count(device_type)
-        if available < num_gpus:
-            label = "CUDA" if device_type == "cuda" else "XPU"
-            raise ValueError(
-                f"requested num_gpus={num_gpus}, but only {available} {label} "
-                "device(s) are visible."
-            )
+        device_type = _resolve_parallel_device_type(device_type, num_gpus)
         if dist.is_initialized():
             raise RuntimeError(
                 "torch.distributed is already initialized; call "
@@ -273,36 +318,9 @@ class ParallelLoopMapper:
         # Validate schedule options across all target GPUs before spawning
         # worker processes, and resolve "auto" acceleration to a backend every
         # rank supports on heterogeneous hosts.
-        eff_acc_opt: AccelerateOptions = accelerate
-        if accelerate == "auto":
-            all_triton = all(
-                _device_supports_triton_backend(torch.device(device_type, r))
-                and triton_is_usable(torch.device(device_type, r))
-                for r in range(num_gpus)
-            )
-            if not all_triton:
-                eff_acc_opt = dataclasses.replace(
-                    AcceleratedInference.from_preset("balanced"),  # type: ignore[arg-type]
-                    backend="pytorch",
-                )
-        else:
-            from types import SimpleNamespace
-
-            probe_model = SimpleNamespace(
-                embed_dim=1024,
-                aggregator=SimpleNamespace(
-                    inter_frame_blocks=(
-                        SimpleNamespace(attn=SimpleNamespace(num_heads=16)),
-                    )
-                ),
-            )
-            for r in range(num_gpus):
-                resolve_accelerated(
-                    accelerate,
-                    model=probe_model,  # type: ignore[arg-type]
-                    device=torch.device(device_type, r),
-                    sequence_parallel=True,
-                )
+        eff_acc_opt = _resolve_worker_acceleration(
+            accelerate, device_type, num_gpus
+        )
         pre_mem = resolve_memory_efficient(
             eff_me_opt,
             device=self.device,
