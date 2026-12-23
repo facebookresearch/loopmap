@@ -10,3 +10,4 @@ runs/
 *.pt
 *.npz
 *.ply
+*.rrd
