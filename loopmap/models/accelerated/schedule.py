@@ -504,6 +504,7 @@ def _run_global_block_accelerated(
     use_triton: bool = True,
     compute_dtype: torch.dtype = torch.bfloat16,
     sequence_parallel: SequenceParallelInference | None = None,
+    stable_clusters: bool = False,
 ) -> None:
     from . import sparse_ops
 
@@ -584,6 +585,7 @@ def _run_global_block_accelerated(
             init_centroids=init_cents,
             kmeans_iters=km_iters,
             min_sampled_keys=accel_config.min_sampled_keys,
+            stable_clusters=stable_clusters,
         )
     else:
         from . import pytorch_ops
@@ -598,6 +600,7 @@ def _run_global_block_accelerated(
             init_centroids=init_cents,
             kmeans_iters=km_iters,
             min_sampled_keys=accel_config.min_sampled_keys,
+            stable_clusters=stable_clusters,
         )
 
     if accel_config.warm_start_kmeans:
@@ -704,6 +707,8 @@ def _refine_single_sample_accelerated(
     use_triton: bool,
     compute_dtype: torch.dtype,
     sequence_parallel: SequenceParallelInference | None = None,
+    frame_rope: tuple[Tensor, Tensor] | None = None,
+    stable_clusters: bool = False,
 ) -> tuple[list[Tensor | None], Tensor]:
     if use_triton:
         from . import fused_ops as ops
@@ -722,7 +727,8 @@ def _refine_single_sample_accelerated(
     _, num_frames, num_tokens, embed_dim = tokens.shape
     patch_token_start = aggregator.patch_token_start
     frames_per_chunk = eff_mem.frames_per_chunk(num_tokens)
-    frame_rope = aggregator.patch_rope(patch_grid_hw, exec_device)
+    if frame_rope is None:
+        frame_rope = aggregator.patch_rope(patch_grid_hw, exec_device)
     output_device = original_tokens.device
     final_layer = aggregator.depth - 1
     outputs: list[Tensor | None] = [None] * aggregator.depth
@@ -737,10 +743,19 @@ def _refine_single_sample_accelerated(
         for layer_idx in range(aggregator.depth):
             frame_view = tokens.view(num_frames, num_tokens, embed_dim)
             for start in range(0, frame_view.shape[0], frames_per_chunk):
+                chunk = slice(start, start + frames_per_chunk)
+                chunk_rope = (
+                    (
+                        frame_rope[0][chunk].contiguous(),
+                        frame_rope[1][chunk].contiguous(),
+                    )
+                    if frame_rope[0].ndim == 3
+                    else frame_rope
+                )
                 ops.run_dense_block_inplace(
                     aggregator.frame_blocks[layer_idx],
-                    frame_view[start : start + frames_per_chunk],
-                    frame_rope,
+                    frame_view[chunk],
+                    chunk_rope,
                     compute_dtype,
                 )
 
@@ -771,6 +786,7 @@ def _refine_single_sample_accelerated(
                     use_triton=use_triton,
                     compute_dtype=compute_dtype,
                     sequence_parallel=sequence_parallel,
+                    stable_clusters=stable_clusters,
                 )
             elif sequence_parallel is not None:
                 all_special = (
@@ -841,8 +857,16 @@ def refine_latent_accelerated(
     session: AcceleratedSession,
     *,
     sequence_parallel: SequenceParallelInference | None = None,
+    frame_rope: tuple[Tensor, Tensor] | None = None,
+    stable_clusters: bool = False,
 ) -> tuple[list[Tensor | None], Tensor]:
-    """Run one accelerated fusion + aggregator pass on one or more devices."""
+    """Run one accelerated fusion + aggregator pass on one or more devices.
+
+    ``frame_rope`` optionally overrides the frame-block patch RoPE, either as a
+    shared ``(P, ...)`` grid or per-frame ``(F, P, ...)`` tables matching
+    ``original_tokens.shape[2] - aggregator.patch_token_start`` patch tokens.
+    ``stable_clusters`` replaces k-means atomic sums with ordered sums.
+    """
     check_memory_efficient_support()
     if aggregator.training:
         raise RuntimeError("Accelerated LoopMap inference requires eval mode.")
@@ -913,6 +937,8 @@ def refine_latent_accelerated(
                 use_triton=use_triton,
                 compute_dtype=compute_dtype,
                 sequence_parallel=sequence_parallel,
+                frame_rope=frame_rope,
+                stable_clusters=stable_clusters,
             )
 
         per_sample_outputs: list[list[Tensor | None]] = []
@@ -938,6 +964,8 @@ def refine_latent_accelerated(
                 use_triton=use_triton,
                 compute_dtype=compute_dtype,
                 sequence_parallel=sequence_parallel,
+                frame_rope=frame_rope,
+                stable_clusters=stable_clusters,
             )
             per_sample_outputs.append(s_out)
             per_sample_latents.append(s_lat)

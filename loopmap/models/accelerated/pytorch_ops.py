@@ -234,6 +234,9 @@ def _apply_qk_norm_and_rope(
         sin, cos = rope
         sin_f = sin.float()
         cos_f = cos.float()
+        if sin_f.ndim == 3:
+            sin_f = sin_f.unsqueeze(1)
+            cos_f = cos_f.unsqueeze(1)
         seq_len = q.shape[-2]
         prefix = seq_len - sin_f.shape[-2]
         q_f = q.float()
@@ -784,6 +787,7 @@ def cluster_queries_pytorch(
     *,
     init_centroids: Tensor | None = None,
     num_iters: int = KMEANS_ITERATIONS,
+    stable_clusters: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Cluster queries per head and return ``(assignment, c_cast, c_fp32)``."""
     num_heads, num_queries, head_dim = queries.shape
@@ -800,13 +804,25 @@ def cluster_queries_pytorch(
     assignment: Tensor | None = None
     iters = max(1, num_iters)
     for step_idx in range(iters):
-        assignment, _, sums, sizes = _assign_to_centroids_pytorch(
-            queries,
-            centroids,
-            has_sums=True,
-            need_assignment=(step_idx == iters - 1),
-            need_best=False,
-        )
+        if stable_clusters:
+            from .sparse_ops import ordered_cluster_sums
+
+            assignment, _, _, _ = _assign_to_centroids_pytorch(
+                queries,
+                centroids,
+                has_sums=False,
+                need_assignment=True,
+                need_best=False,
+            )
+            sums, sizes = ordered_cluster_sums(queries, assignment, target_g)
+        else:
+            assignment, _, sums, sizes = _assign_to_centroids_pytorch(
+                queries,
+                centroids,
+                has_sums=True,
+                need_assignment=(step_idx == iters - 1),
+                need_best=False,
+            )
         assert sums is not None and sizes is not None
         is_filled = sizes[:, None] > 0
         centroids = torch.where(
@@ -832,6 +848,7 @@ def build_sparse_plan_pytorch(
     init_centroids: Tensor | None = None,
     kmeans_iters: int = KMEANS_ITERATIONS,
     min_sampled_keys: int = MIN_BUDGET,
+    stable_clusters: bool = False,
 ) -> tuple[SparseAttentionPlan, Tensor]:
     """Create a sampled-key plan via chunked PyTorch GEMMs (no Triton)."""
     from .sparse_ops import SamplingLayout
@@ -841,6 +858,7 @@ def build_sparse_plan_pytorch(
         generator,
         init_centroids=init_centroids,
         num_iters=kmeans_iters,
+        stable_clusters=stable_clusters,
     )
     num_heads = keys.shape[0]
     head_dim = keys.shape[-1]
