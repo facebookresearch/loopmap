@@ -385,12 +385,107 @@ def _seed_centroids_d2(
     return seeds
 
 
+@triton.jit
+def _ordered_cluster_sum_kernel(
+    Q,
+    ORDER,
+    BOUNDS,
+    SUMS,
+    SIZES,
+    stride_qh,
+    stride_qn,
+    N,
+    G,
+    D: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    head = row // G
+    start = tl.load(BOUNDS + row + head)
+    end = tl.load(BOUNDS + row + head + 1)
+    dims = tl.arange(0, D)
+    partial = tl.zeros([BLOCK, D], tl.float32)
+    for offset in range(start, end, BLOCK):
+        rank = offset + tl.arange(0, BLOCK)
+        valid = rank < end
+        ids = tl.load(ORDER + head * N + rank, mask=valid, other=0).to(tl.int64)
+        x = tl.load(
+            Q + head * stride_qh + ids[:, None] * stride_qn + dims[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        )
+        partial += x.to(tl.float32)
+    tl.store(SUMS + row * D + dims, tl.sum(partial, 0))
+    tl.store(SIZES + row, (end - start).to(tl.float32))
+
+
+def ordered_cluster_sums(
+    queries: Tensor, assignment: Tensor, num_clusters: int
+) -> tuple[Tensor, Tensor]:
+    """Deterministic FP32 cluster sums and sizes without atomic reductions."""
+    h, n, d = queries.shape
+    g = num_clusters
+    if queries.is_cuda and d >= 16 and (d & (d - 1)) == 0:
+        sorted_ids, order = torch.sort(assignment.reshape(h, n), stable=True)
+        edges = torch.arange(g + 1, device=queries.device, dtype=torch.int32)
+        bounds = torch.searchsorted(
+            sorted_ids, edges.repeat(h, 1), out_int32=True
+        ).contiguous()
+        sums = torch.empty(
+            (h * g, d), device=queries.device, dtype=torch.float32
+        )
+        sizes = torch.empty(
+            (h * g,), device=queries.device, dtype=torch.float32
+        )
+        _ordered_cluster_sum_kernel[(h * g,)](
+            queries,
+            order.contiguous(),
+            bounds,
+            sums,
+            sizes,
+            queries.stride(0),
+            queries.stride(1),
+            n,
+            g,
+            D=d,
+            BLOCK=64,
+            num_warps=4,
+            num_stages=2,
+        )
+        return sums, sizes
+
+    sums = torch.stack(
+        [
+            torch.stack(
+                [
+                    queries[i][assignment[i] == c].float().sum(dim=0)
+                    for c in range(g)
+                ]
+            )
+            for i in range(h)
+        ]
+    )
+    sizes = torch.stack(
+        [
+            torch.stack(
+                [
+                    (assignment[i] == c).sum(dtype=torch.float32)
+                    for c in range(g)
+                ]
+            )
+            for i in range(h)
+        ]
+    )
+    return sums.reshape(h * g, d), sizes.reshape(h * g)
+
+
 def cluster_queries(
     queries: Tensor,
     generator: torch.Generator,
     *,
     init_centroids: Tensor | None = None,
     num_iters: int = KMEANS_ITERATIONS,
+    stable_clusters: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Cluster queries per head and return ``(assignment, c_bf16, c_fp32)``."""
     num_heads, num_queries, head_dim = queries.shape
@@ -407,13 +502,23 @@ def cluster_queries(
     assignment: Tensor | None = None
     iters = max(1, num_iters)
     for step_idx in range(iters):
-        assignment, _, sums, sizes = _assign_to_centroids(
-            queries,
-            centroids,
-            has_sums=True,
-            need_assignment=(step_idx == iters - 1),
-            need_best=False,
-        )
+        if stable_clusters:
+            assignment, _, _, _ = _assign_to_centroids(
+                queries,
+                centroids,
+                has_sums=False,
+                need_assignment=True,
+                need_best=False,
+            )
+            sums, sizes = ordered_cluster_sums(queries, assignment, target_g)
+        else:
+            assignment, _, sums, sizes = _assign_to_centroids(
+                queries,
+                centroids,
+                has_sums=True,
+                need_assignment=(step_idx == iters - 1),
+                need_best=False,
+            )
         assert sums is not None and sizes is not None
         is_filled = sizes[:, None] > 0
         centroids = torch.where(
@@ -690,6 +795,7 @@ def build_sparse_plan(
     init_centroids: Tensor | None = None,
     kmeans_iters: int = KMEANS_ITERATIONS,
     min_sampled_keys: int = MIN_BUDGET,
+    stable_clusters: bool = False,
 ) -> tuple[SparseAttentionPlan, Tensor]:
     """Create a sampled-key plan and return ``(plan, centroids_fp32)``."""
     assignment, centroids_bf16, centroids_fp32 = cluster_queries(
@@ -697,6 +803,7 @@ def build_sparse_plan(
         generator,
         init_centroids=init_centroids,
         num_iters=kmeans_iters,
+        stable_clusters=stable_clusters,
     )
     num_heads = keys.shape[0]
     head_dim = keys.shape[-1]

@@ -16,6 +16,7 @@
 | `loopmap/models/weight_quantization.py` | Per-channel INT8 weight-only quantization (`W8A16Linear`) for trunk linear layers |
 | `loopmap/models/memory_efficient_inference.py` | The chunked, optionally host-offloaded and weight-quantized inference schedule |
 | `loopmap/inference.py` | Image loading and the `LoopMapper` inference API |
+| `loopmap/sparse_dense.py` | Optional half-patch sparse then full-grid refinement (`reconstruct_sparse_full`), default off |
 | `loopmap/slam.py` | Keyframe selection and camera interpolation for long sequences |
 | `loopmap/utils/` | Camera decoding, PLY / GLB export, sky segmentation, the demos' three.js viewer |
 | `loopmap/cli/` | Installed inference, demo, COLMAP export, and memory benchmark commands |
