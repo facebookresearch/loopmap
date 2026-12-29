@@ -62,6 +62,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import quote
 
 import numpy as np
@@ -80,6 +81,7 @@ from loopmap.models.accelerated import ACCELERATE_PRESETS
 from loopmap.models.adaptive_stopping import LATENT_TOKEN_RMSE_DEFAULT_CUTOFF
 from loopmap.slam import (
     DEFAULT_TOKEN_BUDGET,
+    SlamResult,
     add_trajectory,
     extract_video_frames,
     frame_timestamps,
@@ -1208,48 +1210,20 @@ def sequence_source(run: Path) -> tuple[list[Path], Path | None]:
     return images, videos[0] if videos else None
 
 
-def reconstruct_slam(
-    run_dir: str,
-    max_steps: float,
-    decode_text: str,
-    cutoff: float,
-    patience: float,
-    stream_fps: float,
-    token_budget: float,
-    max_keyframes: float,
-    keyframe_hz: float,
-    min_keyframe_hz: float,
-    memory_efficient: bool,
-    show_cameras: bool,
-    mask_sky: bool,
-    filter_black: bool,
-    filter_white: bool,
-    filter_edges: bool,
-    decode_all: bool = False,
-    stretch_mixed_aspect: bool = False,
-    accelerate: str | None = None,
-):
-    """SLAM mode: keyframes at a uniform stride from the budget and the
-    frequencies, LoopMap on them, every other frame's camera interpolated.
+class _SlamSource(NamedTuple):
+    num_frames: int
+    source_hw: tuple[int, int]
+    stream_hz: float | None
+    timestamps: np.ndarray
+    timestamp_source: str
+    frame_names: list[str]
+    source: str
 
-    Returns the viewer, the K_stop npz, the GLB, the log, the pass and frame
-    dropdown updates, the result folder (``<run>/slam``), the TUM trajectory
-    and the keyframes for the Inputs gallery (captioned with their frames).
-    """
+
+def _inspect_slam_source(
+    run: Path, images: list[Path], video: Path | None, stream_fps_val: float
+) -> _SlamSource:
     import gradio as gr
-
-    run = _resolve_run_dir(run_dir)
-    images, video = sequence_source(run)
-    if video is None and not images:
-        raise gr.Error("Upload images or a video first.")
-    max_steps = int(max_steps)
-    decode_steps = requested_steps(decode_text, decode_all, 1, max_steps)
-
-    stream_fps_val = float(stream_fps or 0)
-    token_budget_val = int(token_budget or 0)
-    max_keyframes_val = int(max_keyframes or 0)
-    keyframe_hz_val = float(keyframe_hz or 0)
-    min_keyframe_hz_val = float(min_keyframe_hz or 0)
 
     if video is not None:
         try:
@@ -1296,6 +1270,28 @@ def reconstruct_slam(
         source = f"images, {stream_hz:g} Hz" if stream_hz else "images"
     if num_frames == 0:
         raise gr.Error("The video has no frames.")
+    return _SlamSource(
+        num_frames=num_frames,
+        source_hw=source_hw,
+        stream_hz=stream_hz,
+        timestamps=timestamps,
+        timestamp_source=timestamp_source,
+        frame_names=frame_names,
+        source=source,
+    )
+
+
+def _select_slam_keyframes(
+    num_frames: int,
+    source_hw: tuple[int, int],
+    stream_hz: float | None,
+    token_budget_val: int,
+    max_keyframes_val: int,
+    keyframe_hz_val: float,
+    min_keyframe_hz_val: float,
+) -> tuple[int, int, int, list[int]]:
+    import gradio as gr
+
     try:
         height, width = inference_size_hw(*source_hw, long_side=ARGS.long_side)
     except ValueError as error:
@@ -1314,8 +1310,18 @@ def reconstruct_slam(
     except ValueError as error:
         raise gr.Error(f"Keyframe selection: {error}") from error
     keyframes = keyframe_positions(num_frames, stride)
+    return height, width, stride, keyframes
 
-    result_dir = run / "slam"
+
+def _prepare_slam_keyframes(
+    run: Path,
+    result_dir: Path,
+    images: list[Path],
+    video: Path | None,
+    keyframes: list[int],
+) -> list[Path]:
+    import gradio as gr
+
     with _run_lock(result_dir):
         if result_dir.exists():
             shutil.rmtree(result_dir)
@@ -1335,16 +1341,24 @@ def reconstruct_slam(
                 ) from error
         else:
             keyframe_paths = [images[position] for position in keyframes]
-    resize_policy = "stretch" if stretch_mixed_aspect else "strict"
-    keyframe_images = _load_images_or_error(
-        keyframe_paths, resize_policy=resize_policy, run=run
-    )
+    return keyframe_paths
 
-    rule = {
-        "criterion": "latent_token_rmse",
-        "cutoff": float(cutoff),
-        "patience": int(patience),
-    }
+
+def _run_slam_inference(
+    run: Path,
+    keyframe_paths: list[Path],
+    keyframe_images: torch.Tensor,
+    keyframes: list[int],
+    num_frames: int,
+    max_steps: int,
+    decode_steps: list[int] | None,
+    rule: dict,
+    timestamps: np.ndarray,
+    memory_efficient: bool,
+    accelerate: str | None = None,
+) -> tuple[SlamResult, float, str, str | bool]:
+    import gradio as gr
+
     acc_opt = accelerate or getattr(ARGS, "accelerate", "auto")
     cli_mem = getattr(ARGS, "memory_efficient", "auto")
     if memory_efficient:
@@ -1382,47 +1396,159 @@ def reconstruct_slam(
         text = _strip_paths(str(error), ARGS.workdir, run, paths=keyframe_paths)
         raise gr.Error(f"SLAM reconstruction failed: {text}") from error
     elapsed = time.perf_counter() - started
+    return result, elapsed, acc_opt, mem_opt
+
+
+def _save_slam_outputs(
+    result_dir: Path,
+    result: SlamResult,
+    image_array: np.ndarray,
+    keyframe_names: np.ndarray,
+    keyframes: list[int],
+    frame_names: list[str],
+    timestamps: np.ndarray,
+    timestamp_source: str,
+    choices: list[str],
+) -> Path:
+    loop = result.loop
+    for step, reconstruction in sorted(loop.reconstructions.items()):
+        name = "K_stop" if step == loop.stop_step else f"K{step}"
+        _atomic_savez(
+            result_dir / f"{name}.npz",
+            images=image_array,
+            frames=keyframe_names,
+            keyframes=keyframes,
+            **reconstruction.to_numpy(),
+        )
+        if name != "K_stop":
+            choices.append(name)
+    choices.insert(0, f"K_stop (pass {loop.stop_step})")
+    _atomic_savez(
+        result_dir / "trajectory.npz",
+        camera_to_world=result.camera_to_world,
+        intrinsics=result.intrinsics,
+        is_keyframe=result.is_keyframe,
+        keyframes=keyframes,
+        frames=np.array(frame_names),
+        timestamps=result.timestamps,
+        timestamp_source=timestamp_source,
+        stop_step=loop.stop_step,
+        trajectory_step=result.trajectory_step,
+        **{
+            f"camera_to_world_K{step}": poses
+            for step, poses in result.trajectories.items()
+            if step != loop.stop_step
+        },
+    )
+    tum = result_dir / "trajectory_tum.txt"
+    _atomic_write_tum(tum, result.camera_to_world, timestamps)
+    return tum
+
+
+def reconstruct_slam(
+    run_dir: str,
+    max_steps: float,
+    decode_text: str,
+    cutoff: float,
+    patience: float,
+    stream_fps: float,
+    token_budget: float,
+    max_keyframes: float,
+    keyframe_hz: float,
+    min_keyframe_hz: float,
+    memory_efficient: bool,
+    show_cameras: bool,
+    mask_sky: bool,
+    filter_black: bool,
+    filter_white: bool,
+    filter_edges: bool,
+    decode_all: bool = False,
+    stretch_mixed_aspect: bool = False,
+    accelerate: str | None = None,
+):
+    """SLAM mode: keyframes at a uniform stride from the budget and the
+    frequencies, LoopMap on them, every other frame's camera interpolated.
+
+    Returns the viewer, the K_stop npz, the GLB, the log, the pass and frame
+    dropdown updates, the result folder (``<run>/slam``), the TUM trajectory
+    and the keyframes for the Inputs gallery (captioned with their frames).
+    """
+    import gradio as gr
+
+    run = _resolve_run_dir(run_dir)
+    images, video = sequence_source(run)
+    if video is None and not images:
+        raise gr.Error("Upload images or a video first.")
+    max_steps = int(max_steps)
+    decode_steps = requested_steps(decode_text, decode_all, 1, max_steps)
+
+    stream_fps_val = float(stream_fps or 0)
+    token_budget_val = int(token_budget or 0)
+    max_keyframes_val = int(max_keyframes or 0)
+    keyframe_hz_val = float(keyframe_hz or 0)
+    min_keyframe_hz_val = float(min_keyframe_hz or 0)
+
+    slam_source = _inspect_slam_source(run, images, video, stream_fps_val)
+    height, width, stride, keyframes = _select_slam_keyframes(
+        slam_source.num_frames,
+        slam_source.source_hw,
+        slam_source.stream_hz,
+        token_budget_val,
+        max_keyframes_val,
+        keyframe_hz_val,
+        min_keyframe_hz_val,
+    )
+
+    result_dir = run / "slam"
+    keyframe_paths = _prepare_slam_keyframes(
+        run, result_dir, images, video, keyframes
+    )
+    resize_policy = "stretch" if stretch_mixed_aspect else "strict"
+    keyframe_images = _load_images_or_error(
+        keyframe_paths, resize_policy=resize_policy, run=run
+    )
+
+    rule = {
+        "criterion": "latent_token_rmse",
+        "cutoff": float(cutoff),
+        "patience": int(patience),
+    }
+    result, elapsed, acc_opt, mem_opt = _run_slam_inference(
+        run,
+        keyframe_paths,
+        keyframe_images,
+        keyframes,
+        slam_source.num_frames,
+        max_steps,
+        decode_steps,
+        rule,
+        slam_source.timestamps,
+        memory_efficient,
+        accelerate=accelerate,
+    )
 
     loop = result.loop
     image_array = keyframe_images.numpy()
-    keyframe_names = np.array([frame_names[index] for index in keyframes])
+    keyframe_names = np.array(
+        [slam_source.frame_names[index] for index in keyframes]
+    )
     choices = []
     with _run_lock(result_dir):
-        for step, reconstruction in sorted(loop.reconstructions.items()):
-            name = "K_stop" if step == loop.stop_step else f"K{step}"
-            _atomic_savez(
-                result_dir / f"{name}.npz",
-                images=image_array,
-                frames=keyframe_names,
-                keyframes=keyframes,
-                **reconstruction.to_numpy(),
-            )
-            if name != "K_stop":
-                choices.append(name)
-        choices.insert(0, f"K_stop (pass {loop.stop_step})")
-        _atomic_savez(
-            result_dir / "trajectory.npz",
-            camera_to_world=result.camera_to_world,
-            intrinsics=result.intrinsics,
-            is_keyframe=result.is_keyframe,
-            keyframes=keyframes,
-            frames=np.array(frame_names),
-            timestamps=result.timestamps,
-            timestamp_source=timestamp_source,
-            stop_step=loop.stop_step,
-            trajectory_step=result.trajectory_step,
-            **{
-                f"camera_to_world_K{step}": poses
-                for step, poses in result.trajectories.items()
-                if step != loop.stop_step
-            },
+        tum = _save_slam_outputs(
+            result_dir,
+            result,
+            image_array,
+            keyframe_names,
+            keyframes,
+            slam_source.frame_names,
+            slam_source.timestamps,
+            slam_source.timestamp_source,
+            choices,
         )
-        tum = result_dir / "trajectory_tum.txt"
-        _atomic_write_tum(tum, result.camera_to_world, timestamps)
         summary = {
-            "source": source,
-            "num_frames": num_frames,
-            "stream_hz": stream_hz,
+            "source": slam_source.source,
+            "num_frames": slam_source.num_frames,
+            "stream_hz": slam_source.stream_hz,
             "resolution_hw": [height, width],
             "stride": stride,
             "num_keyframes": len(keyframes),
@@ -1449,19 +1575,24 @@ def reconstruct_slam(
     gc.collect()
     device_empty_cache()
 
-    rate = f" ({stream_hz / stride:.2f} keyframes/s)" if stream_hz else ""
+    rate = (
+        f" ({slam_source.stream_hz / stride:.2f} keyframes/s)"
+        if slam_source.stream_hz
+        else ""
+    )
     fired = (
         "the stopping rule fired"
         if summary["stopped"]
         else f"the rule did not fire within {max_steps} passes"
     )
     log = (
-        f"SLAM: {num_frames} frames ({source}) at {height}x{width}: stride "
-        f"{stride} -> {len(keyframes)} keyframes{rate}. K_stop = "
-        f"{summary['stop_step']} ({fired}); {summary['executed_steps']} passes "
-        f"over the keyframes in {elapsed:.1f} s. The other "
-        f"{num_frames - len(keyframes)} frames' cameras are interpolated "
-        "(dark line in the viewer)."
+        f"SLAM: {slam_source.num_frames} frames ({slam_source.source}) "
+        f"at {height}x{width}: stride {stride} -> {len(keyframes)} "
+        f"keyframes{rate}. K_stop = {summary['stop_step']} ({fired}); "
+        f"{summary['executed_steps']} passes over the keyframes in "
+        f"{elapsed:.1f} s. The other "
+        f"{slam_source.num_frames - len(keyframes)} frames' cameras "
+        "are interpolated (dark line in the viewer)."
     )
     frame_choices = ["All"] + [
         f"{index}: {name}" for index, name in enumerate(keyframe_names)
