@@ -21,14 +21,25 @@ reconstruction = result.stop_result
 assert reconstruction is not None  # always true for a fresh loop
 ```
 
-Images are float RGB in `[0, 1]`, shaped `(views, 3, height, width)`. Both sides of the inference grid are multiples of the model's patch size (16 by default). The loader applies EXIF orientation and resizes to the first image's grid. It rejects mixed source aspect ratios differing by more than 1%; set `resize_policy="stretch"` only if intentional, or crop the inputs to a common ratio first. `load_images` returns the tensor alone. `load_image_sequence` also returns the input path, EXIF orientation, oriented source size, inference size, and source-to-inference transform per frame. The transform maps **oriented** source pixel centers; it does not undo EXIF orientation to the encoded file grid.
+Images are float RGB in `[0, 1]`, shaped `(views, 3, height, width)`. Both sides of the inference grid are multiples of the model's patch size (16 by default). The loader applies EXIF orientation (`apply_exif=True`), center-crops each image to match a shared patch-aligned inference grid (`resize_policy="crop"`, the default, preserving square pixels `fx == fy` and using the median oriented aspect ratio on mixed collections, tie-broken toward frame 0; pass `size_hw=(height, width)` to set the grid explicitly), and resizes with Lanczos downscaling (bicubic when upscaling). Pass `resize_policy="strict"` to reject mixed source aspect ratios differing by more than 1%, or `resize_policy="stretch"` to resize without aspect cropping.
+
+`load_images` returns the tensor alone. `load_image_sequence` also returns an `ImageTransform` per frame with the input path, EXIF orientation (`exif_orientation`, `exif_applied`), oriented source size (`source_hw`), pre-EXIF encoded size (`raw_source_hw`), crop box (`crop_box_xyxy`), inference size (`inference_hw`), and exact `source_to_inference` pixel-center matrix. Use `transform.intrinsics_to_source(K, unorient=True)` and `transform.pose_to_unoriented(c2w)` to map predicted intrinsics and OpenCV camera-to-world poses back to the raw pre-EXIF file grid (supported for rotation-only EXIF orientations 1, 3, 6, and 8).
+
+## Input assumptions and evaluation preprocessing
+
+LoopMap was trained on **undistorted pinhole images** with **square pixels (`fx = fy`)**, a **centered principal point `(W/2, H/2)`**, and **upright (gravity-aligned) orientation** at a 512-pixel long side (e.g., `512×336` for 3:2 photos). For best accuracy — especially when reproducing strict pose metrics (`AUC@1°`) on calibrated benchmarks:
+
+- **Principal-point centering:** LoopMap decodes cameras assuming `(cx, cy) = (W/2, H/2)`. On calibrated datasets where the sensor principal point is off-center (even by ~0.2°–0.3°, such as ~10–17 px on 6k DSLR images), pass calibrated `(cx, cy)` coordinates in oriented source pixels via `load_image_sequence(paths, principal_points=...)` so each frame is symmetrically cropped around `(cx, cy)` before resizing.
+- **Aspect-preserving cropping:** Keep the default `resize_policy="crop"` (rather than stretching to patch-aligned sizes such as `512×336` from `3:2`, which introduces a ~1.6% anisotropic focal-length distortion).
+- **Resolution:** Paper evaluations and the runtime/memory benchmarks use `long_side=512` (the default of `load_images`, `load_image_sequence`, and `loopmap-benchmark-memory`, e.g., `512×336` for 3:2 photos). Pass `size_hw=(height, width)` to pin a specific patch-aligned grid.
+- **Orientation:** EXIF orientation tags are applied automatically (`apply_exif=True`). For datasets whose EXIF tags were stripped leaving portrait frames stored sideways, rotate those frames upright (and apply the matching pose rotation when comparing against ground truth) before loading.
 
 ## Result geometry
 
 For one decoded pass:
 
 - `camera_to_world`: `(views, 4, 4)`, OpenCV camera axes (+X right, +Y down, +Z forward). The first view defines the output world frame. Scale is arbitrary and not necessarily the same between passes.
-- `intrinsics`: `(views, 3, 3)`, zero-skew pinhole intrinsics at inference resolution. In LoopMap's grid, the first pixel center is `(0, 0)`. To map intrinsics back to the oriented source grid, left-multiply by the inverse of `ImageTransform.source_to_inference`.
+- `intrinsics`: `(views, 3, 3)`, zero-skew pinhole intrinsics at inference resolution. In LoopMap's grid, the first pixel center is `(0, 0)`. To map intrinsics back to the oriented source grid, call `transform.intrinsics_to_source(K)` (or left-multiply by the inverse of `ImageTransform.source_to_inference`); pass `unorient=True` to map back to the raw pre-EXIF file grid.
 - `depth`: `(views, height, width)`, depth along camera Z, not distance along the ray. It shares the output scale of positions and translation.
 - `points`: `(views, height, width, 3)`, world XYZ ordered alongside the input pixels.
 - `refinement_steps`: the absolute pass index of this result.

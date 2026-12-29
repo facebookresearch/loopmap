@@ -327,7 +327,8 @@ def test_cli_resize_policy_and_preflight_edge_cases(
     assert not called
     capsys.readouterr()
 
-    # --resize-policy stretch allows mixed-aspect images in loopmap-infer.
+    # Default --resize-policy crop and --resize-policy stretch allow
+    # mixed-aspect images in loopmap-infer; --resize-policy strict rejects them.
     from tests.conftest import make_tiny_model
 
     mapper = LoopMapper(make_tiny_model(), "cpu")
@@ -336,6 +337,46 @@ def test_cli_resize_policy_and_preflight_edge_cases(
         "from_checkpoint",
         classmethod(lambda cls, *_a, **_k: mapper),
     )
+    with pytest.raises(SystemExit, match="2"):
+        _run(
+            infer,
+            monkeypatch,
+            "--checkpoint",
+            checkpoint,
+            "--images",
+            mixed,
+            "--output",
+            tmp_path / "strict.npz",
+            "--long-side",
+            "32",
+            "--resize-policy",
+            "strict",
+            "--steps",
+            "1",
+            "--device",
+            "cpu",
+        )
+    capsys.readouterr()
+
+    out_crop = tmp_path / "cropped.npz"
+    _run(
+        infer,
+        monkeypatch,
+        "--checkpoint",
+        checkpoint,
+        "--images",
+        mixed,
+        "--output",
+        out_crop,
+        "--long-side",
+        "32",
+        "--steps",
+        "1",
+        "--device",
+        "cpu",
+    )
+    assert out_crop.is_file()
+
     out_npz = tmp_path / "stretched.npz"
     _run(
         infer,

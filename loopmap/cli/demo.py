@@ -107,8 +107,11 @@ def main() -> None:
     parser.add_argument(
         "--resize-policy",
         choices=RESIZE_POLICIES,
-        default="strict",
-        help="strict rejects mixed aspect ratios; stretch resizes to view 0",
+        default="crop",
+        help=(
+            "crop center-crops to preserve square pixels (default); "
+            "strict rejects mixed aspect ratios; stretch resizes without crop"
+        ),
     )
     parser.add_argument(
         "--no-ply", action="store_true", help="skip the point clouds"

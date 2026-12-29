@@ -123,9 +123,9 @@ looped.stop_step, looped.primary.depth, looped.reconstructions[4].depth
 result = mapper.loop(images, max_steps=8, adaptive_stopping=False).primary
 ```
 
-`LoopMapper` runs under `torch.inference_mode()`, so no context manager is needed. Poses are camera-to-world in OpenCV
+`LoopMapper` runs under `torch.inference_mode()`, so no context manager is needed. `load_images` applies EXIF orientation and aspect-preserving center cropping at a 512-pixel long side by default (preserving square pixels `fx = fy`; pass `principal_points=...` for calibrated datasets with off-center principal points). Poses are camera-to-world in OpenCV
 axes (+X right, +Y down, +Z forward), relative to the first view and up to a global scale; depth is z-depth in the same
-scale. See the [inference API](docs/api.md) for resize transforms, output shapes, checkpoint verification,
+scale. See the [inference API](docs/api.md) for [input assumptions and evaluation preprocessing](docs/api.md#input-assumptions-and-evaluation-preprocessing), resize/EXIF transforms, output shapes,
 and how to continue a loop after it has stopped.
 
 ### Acceleration & Memory Presets
@@ -167,26 +167,28 @@ See [API](docs/api.md) and [model contracts](docs/model.md) for details.
 
 ## Runtime and GPU Memory
 
-With `accelerate="auto"` and `memory_efficient="auto"` (enabled by default on `LoopMapper` and `ParallelLoopMapper`), LoopMap uses fused Triton LayerNorm/RoPE/MLP kernels, hybrid dense / [ASAP3R](https://asap3r.github.io/) importance-sampled global attention, and per-channel INT8 trunk weight quantization (`W8A16`, cutting resident GPU weights from 4.27 GiB to **1.81 GiB** with negligible accuracy impact), achieving up to **13.6×** faster inference at 500 frames on a single GPU and scaling to 100 frames in **7.9 GiB**, 1,000 frames in **22.1 GiB**, and 2,000 frames within **41.8 GiB** VRAM (or 500 frames in **11.9 GiB** under `accelerate="low_vram"`).
+With `accelerate="auto"` and `memory_efficient="auto"` (enabled by default on `LoopMapper` and `ParallelLoopMapper`), LoopMap uses fused Triton LayerNorm/RoPE/MLP kernels, hybrid dense / [ASAP3R](https://asap3r.github.io/) importance-sampled global attention, and per-channel INT8 trunk weight quantization (`W8A16`, cutting resident GPU weights from 4.27 GiB to **1.81 GiB** with negligible accuracy impact), achieving up to **14.6×** faster inference at 1,000 frames on a single NVIDIA A100 (80 GB) at the default `long_side=512` resolution (`512×336` for 3:2 photos), scaling to 100 frames in **6.0 GiB**, 500 frames in **21.7 GiB**, and 2,000 frames within **28.5 GiB** VRAM (or 1,000 frames in **15.3 GiB** under `accelerate="low_vram"`).
 
-### Single-GPU acceleration (`624×416` inputs, 4 iterations, BF16 autocast + TF32, NVIDIA A100 80 GB)
+### Single-GPU acceleration (`512×336` inputs, `long_side=512`, 4 iterations, BF16 autocast + TF32, NVIDIA A100 80 GB)
 
 | Mode | 1 frame | 16 frames | 100 frames | 500 frames | 1000 frames | 2000 frames |
 |---|---|---|---|---|---|---|
-| Plain (`accelerate="off", memory_efficient="off"`) | 4.45 GiB / 0.3 s | 6.02 GiB / 1.8 s | 12.62 GiB / 27.9 s | 45.95 GiB / 562.2 s | OOM | OOM |
-| **Accelerated (`auto` / `balanced`, default)** | **1.99 GiB / 0.4 s** | **3.54 GiB / 1.2 s** | **7.90 GiB / 6.8 s** | **31.51 GiB / 41.3 s** | **22.05 GiB / 205.1 s** | **41.84 GiB / 539.0 s** |
-| Accelerated (`low_vram`) | 1.99 GiB / 0.4 s | 3.54 GiB / 1.3 s | 7.83 GiB / 6.9 s | 11.87 GiB / 99.5 s | 21.90 GiB / 216.9 s | 40.4 GiB / 537 s |
+| Plain (`accelerate="off", memory_efficient="off"`) | 4.39 GiB / 0.3 s | 5.38 GiB / 1.1 s | 9.84 GiB / 13.8 s | 32.09 GiB / 253.6 s | 59.89 GiB / 993.0 s | OOM |
+| **Accelerated (`auto` / `balanced`, default)** | **1.94 GiB / 0.4 s** | **2.97 GiB / 0.9 s** | **5.96 GiB / 4.6 s** | **21.68 GiB / 28.2 s** | **41.47 GiB / 68.2 s** | **28.52 GiB\* / 335.1 s\*** |
+| Accelerated (`low_vram`) | 1.94 GiB / 0.4 s | 2.97 GiB / 0.7 s | 5.84 GiB / 4.1 s | 8.55 GiB\* / 61.7 s\* | 15.27 GiB\* / 135.4 s\* | 28.55 GiB\* / 330.4 s\* |
 
-### Unaccelerated dense schedules (`624×416` inputs, 4 iterations, BF16 autocast + TF32, NVIDIA H200 141 GB)
+### Unaccelerated dense schedules (`512×336` inputs, `long_side=512`, 4 iterations, BF16 autocast + TF32, NVIDIA A100 80 GB)
 
-| Mode | 10 frames | 100 frames | 500 frames | 1000 frames | 2000 frames |
-|---|---|---|---|---|---|
-| Plain (`accelerate="off", memory_efficient="off"`) | 5.54 GiB / 0.62 s | 12.61 GiB / 11.1 s | 45.94 GiB / 222 s | 87.61 GiB / 899 s | OOM |
-| Memory-efficient (`accelerate="off", memory_efficient="on"`) | 5.58 GiB / 0.68 s | 12.04 GiB / 11.8 s | 32.48 GiB / 216 s | 57.43 GiB / 835 s | 107.33 GiB / 3371 s |
-| Memory-efficient + offload (`accelerate="off", memory_efficient="offload"`) | 5.19 GiB / 1.86 s | 8.25 GiB / 23.7 s | 13.04 GiB / 279 s | 18.31 GiB / 968 s | 28.85 GiB / 3605 s |
+| Mode | 10 frames | 100 frames | 500 frames | 1000 frames |
+|---|---|---|---|---|
+| Plain (`accelerate="off", memory_efficient="off"`) | 5.21 GiB / 0.6 s | 9.84 GiB / 13.8 s | 32.09 GiB / 253.6 s | 59.89 GiB / 993.0 s |
+| Memory-efficient (`accelerate="off", memory_efficient="on"`) | 2.78 GiB / 0.7 s | 7.46 GiB / 14.5 s | 21.17 GiB / 255.6 s | 38.12 GiB / 969.0 s |
+| Memory-efficient + offload (`accelerate="off", memory_efficient="offload"`) | 2.52 GiB\* / 1.3 s\* | 4.85 GiB\* / 19.9 s\* | 8.09 GiB\* / 286.5 s\* | 11.97 GiB\* / 1019.8 s\* |
 
-Peak GPU memory covers weights (**1.81 GiB** with default W8A16 trunk weight quantization, or 4.27 GiB under `Plain`) through decoded outputs and is independent of iteration count. On end-to-end keyframe SLAM sequences on a single NVIDIA H100 (96 GB), the default `balanced` schedule delivers a **4.5× mean (2.7× median)** speedup over dense LoopMap with negligible accuracy change (`-0.39` ATE AUC@5cm points across 226 sequences) and completes long trajectories on 1 GPU that otherwise require multi-GPU sequence parallelism. The same accelerated Triton path runs natively on AMD ROCm GPUs (e.g., **0.4 s / 2.7 s / 19.5 s** for 16 / 100 / 500 frames on AMD Instinct MI350X), while Apple Silicon (`mps` / `mlx`) and non-Triton devices use the portable ASAP3R PyTorch or MLX backends.
-See [docs/benchmarks.md](docs/benchmarks.md) for the full 1–2,000-frame tables, cross-platform measurements, accuracy retention details, and `loopmap-benchmark-memory` reproduction commands.
+*\*Entries marked with `*` activate host RAM offload.*
+
+Peak GPU memory covers weights (**1.81 GiB** with default W8A16 trunk weight quantization, or 4.27 GiB under `Plain`) through decoded outputs and is independent of iteration count. On end-to-end keyframe SLAM sequences on a single NVIDIA H100 (96 GB), the default `balanced` schedule delivers a **4.5× mean (2.7× median)** speedup over dense LoopMap with negligible accuracy change (`-0.39` ATE AUC@5cm points across 226 sequences) and completes long trajectories on 1 GPU that otherwise require multi-GPU sequence parallelism. The same accelerated Triton path runs natively on AMD ROCm GPUs, while Apple Silicon (`mps` / `mlx`) and non-Triton devices use the portable ASAP3R PyTorch or native MLX backends.
+See [docs/benchmarks.md](docs/benchmarks.md) for the full 1–2,000-frame tables, accuracy retention details, and `loopmap-benchmark-memory` reproduction commands.
 
 ---
 

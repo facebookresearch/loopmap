@@ -106,8 +106,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--resize-policy",
         choices=RESIZE_POLICIES,
-        default="strict",
-        help="strict rejects mixed aspect ratios; stretch resizes to view 0",
+        default="crop",
+        help=(
+            "crop center-crops to preserve square pixels (default); "
+            "strict rejects mixed aspect ratios; stretch resizes without crop"
+        ),
     )
     parser.add_argument("--device", default=default_device())
     parser.add_argument(
@@ -123,6 +126,8 @@ def _parser() -> argparse.ArgumentParser:
 def _output_paths(args: argparse.Namespace) -> tuple[Path, set[Path]]:
     source = args.images
     output = args.output
+    if output.is_symlink() and not output.exists():
+        raise ValueError(f"output is a broken symlink: {output}")
     if not output.name or output.is_dir():
         raise ValueError(f"output is not a regular file: {output}")
     if not output.suffix:

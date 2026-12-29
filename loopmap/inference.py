@@ -77,7 +77,84 @@ from loopmap.models.weight_quantization import (
 from loopmap.utils.camera import pixel_rays
 
 StoppingOptions = AdaptiveStoppingConfig | Mapping[str, Any] | Literal[False]
-ResizePolicy = Literal["strict", "stretch"]
+ResizePolicy = Literal["crop", "strict", "stretch"]
+
+# Proper 3D camera rotations R_oriented_from_raw for non-mirrored EXIF tags.
+# Orientations 2, 4, 5, 7 include a reflection (det = -1) and are rejected by
+# proper SO(3) un-orientation helpers.
+_EXIF_ORIENTED_FROM_RAW_ROT: dict[int, np.ndarray] = {
+    1: np.eye(3, dtype=np.float64),
+    3: np.diag([-1.0, -1.0, 1.0]),
+    6: np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]),
+    8: np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]),
+}
+
+
+def _exif_rotation_or_error(orientation: int) -> np.ndarray:
+    rotation = _EXIF_ORIENTED_FROM_RAW_ROT.get(int(orientation))
+    if rotation is None:
+        raise ValueError(
+            f"EXIF orientation {orientation} cannot be inverted as a proper "
+            "3D camera rotation (only orientations 1, 3, 6, and 8 are "
+            "rotation-only)."
+        )
+    return rotation
+
+
+def _crop_box(
+    width: int,
+    height: int,
+    target_hw: tuple[int, int],
+    *,
+    resize_policy: ResizePolicy,
+    principal_point: tuple[float, float] | None,
+) -> tuple[int, int, int, int]:
+    """Compute integer crop box ``(x0, y0, x1, y1)`` centered on
+    ``principal_point`` (or image center) and matching ``target_hw``'s aspect
+    ratio unless ``resize_policy == "stretch"``."""
+    if principal_point is None:
+        cx, cy = (width - 1.0) / 2.0, (height - 1.0) / 2.0
+    else:
+        if len(principal_point) != 2:
+            raise ValueError("principal_point must be a (cx, cy) pair.")
+        cx, cy = float(principal_point[0]), float(principal_point[1])
+        if (
+            not (math.isfinite(cx) and math.isfinite(cy))
+            or not (0.0 <= cx <= width - 1.0)
+            or not (0.0 <= cy <= height - 1.0)
+        ):
+            raise ValueError(
+                f"principal_point ({cx}, {cy}) must lie inside image bounds "
+                f"[0, {width - 1}] x [0, {height - 1}]."
+            )
+    avail_w = 2.0 * min(cx + 0.5, width - 0.5 - cx)
+    avail_h = 2.0 * min(cy + 0.5, height - 0.5 - cy)
+    if principal_point is not None and (
+        avail_w < 0.5 * width or avail_h < 0.5 * height
+    ):
+        raise ValueError(
+            f"principal_point ({cx}, {cy}) is too close to the edge of "
+            f"{width}x{height} for symmetric cropping (expected pixel "
+            "coordinates near the image center, not normalized coordinates)."
+        )
+    if resize_policy == "stretch":
+        crop_w = max(1, min(width, int(round(avail_w))))
+        crop_h = max(1, min(height, int(round(avail_h))))
+    else:
+        out_h, out_w = target_hw
+        target_ar = out_w / out_h
+        if math.isclose(avail_w / avail_h, target_ar, rel_tol=1e-6):
+            crop_w = max(1, min(width, int(round(avail_w))))
+            crop_h = max(1, min(height, int(round(avail_h))))
+        elif avail_w / avail_h > target_ar:
+            crop_h = max(1, min(height, int(round(avail_h))))
+            crop_w = max(1, min(width, int(round(crop_h * target_ar))))
+        else:
+            crop_w = max(1, min(width, int(round(avail_w))))
+            crop_h = max(1, min(height, int(round(crop_w / target_ar))))
+    x0 = max(0, min(width - crop_w, int(round(cx + 0.5 - crop_w / 2.0))))
+    y0 = max(0, min(height - crop_h, int(round(cy + 0.5 - crop_h / 2.0))))
+    return (x0, y0, x0 + crop_w, y0 + crop_h)
 
 
 def inference_size_hw(
@@ -102,23 +179,87 @@ def inference_size_hw(
 
 @dataclass(frozen=True)
 class ImageTransform:
-    """Mapping from the EXIF-oriented source to the inference pixel grid."""
+    """Mapping from the oriented source image to the inference pixel grid."""
 
     path: Path
     source_hw: tuple[int, int]
     inference_hw: tuple[int, int]
     exif_orientation: int
+    crop_box_xyxy: tuple[int, int, int, int] | None = None
+    exif_applied: bool = True
+
+    @property
+    def raw_source_hw(self) -> tuple[int, int]:
+        """Encoded image ``(height, width)`` before EXIF orientation."""
+        if self.exif_applied and self.exif_orientation in (5, 6, 7, 8):
+            return (self.source_hw[1], self.source_hw[0])
+        return self.source_hw
 
     @property
     def source_to_inference(self) -> np.ndarray:
-        """Homogeneous pixel-center transform, including resize offsets."""
-        sy, sx = (
-            out / src
-            for out, src in zip(self.inference_hw, self.source_hw, strict=True)
-        )
+        """Homogeneous pixel-center transform from oriented source to inference
+        grid, including crop and resize offsets."""
+        if self.crop_box_xyxy is None:
+            x0, y0 = 0, 0
+            crop_w, crop_h = self.source_hw[1], self.source_hw[0]
+        else:
+            x0, y0, x1, y1 = self.crop_box_xyxy
+            crop_w, crop_h = x1 - x0, y1 - y0
+        out_h, out_w = self.inference_hw
+        sx = out_w / crop_w
+        sy = out_h / crop_h
         return np.array(
-            [[sx, 0, (sx - 1) / 2], [0, sy, (sy - 1) / 2], [0, 0, 1]]
+            [
+                [sx, 0.0, (sx - 1.0) / 2.0 - sx * x0],
+                [0.0, sy, (sy - 1.0) / 2.0 - sy * y0],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
         )
+
+    def intrinsics_to_source(
+        self, intrinsics: np.ndarray, *, unorient: bool = False
+    ) -> np.ndarray:
+        """Map ``(3, 3)`` inference intrinsics to the oriented source pixel
+        grid, or to the raw encoded file grid when ``unorient=True``."""
+        k_inf = np.asarray(intrinsics, dtype=np.float64)
+        if k_inf.shape != (3, 3):
+            raise ValueError(f"Expected (3, 3) intrinsics, got {k_inf.shape}.")
+        k_src = np.linalg.inv(self.source_to_inference) @ k_inf
+        if not unorient or not self.exif_applied or self.exif_orientation == 1:
+            return k_src
+        _exif_rotation_or_error(self.exif_orientation)
+        h_or, w_or = self.source_hw
+        fx, fy = k_src[0, 0], k_src[1, 1]
+        cx, cy = k_src[0, 2], k_src[1, 2]
+        out = np.eye(3, dtype=np.float64)
+        if self.exif_orientation == 3:
+            out[0, 0], out[1, 1] = fx, fy
+            out[0, 2] = (w_or - 1.0) - cx
+            out[1, 2] = (h_or - 1.0) - cy
+        elif self.exif_orientation == 6:
+            out[0, 0], out[1, 1] = fy, fx
+            out[0, 2] = cy
+            out[1, 2] = (w_or - 1.0) - cx
+        elif self.exif_orientation == 8:
+            out[0, 0], out[1, 1] = fy, fx
+            out[0, 2] = (h_or - 1.0) - cy
+            out[1, 2] = cx
+        return out
+
+    def pose_to_unoriented(self, camera_to_world: np.ndarray) -> np.ndarray:
+        """Map a ``(4, 4)`` OpenCV camera-to-world pose from the EXIF-oriented
+        camera frame back to the raw encoded file's camera frame."""
+        pose = np.asarray(camera_to_world, dtype=np.float64).copy()
+        if pose.shape != (4, 4):
+            raise ValueError(
+                f"Expected (4, 4) camera_to_world, got {pose.shape}."
+            )
+        if not self.exif_applied or self.exif_orientation == 1:
+            return pose
+        rot_or_from_raw = _exif_rotation_or_error(self.exif_orientation)
+        pose[:3, :3] = pose[:3, :3] @ rot_or_from_raw
+        return pose
 
 
 @dataclass(frozen=True)
@@ -127,54 +268,166 @@ class ImageSequence:
     transforms: tuple[ImageTransform, ...]
 
 
+def _oriented_size_wh(path: Path, *, apply_exif: bool) -> tuple[int, int]:
+    """Read oriented ``(width, height)`` from image headers without decoding."""
+    from PIL import Image
+
+    with Image.open(path) as source:
+        width, height = source.size
+        # Pillow's TIFF reader already swaps ``source.size`` for tags 5..8.
+        if (
+            apply_exif
+            and source.format != "TIFF"
+            and int(source.getexif().get(274, 1)) in (5, 6, 7, 8)
+        ):
+            return (height, width)
+        return (width, height)
+
+
+def _select_reference_index(
+    paths: Sequence[Path], *, resize_policy: ResizePolicy, apply_exif: bool
+) -> int:
+    """Choose which frame defines the inference grid.
+
+    Under ``crop``, selects the frame with median oriented aspect ratio
+    (tie-broken toward frame 0), matching the dominant aspect ratio on
+    mixed-orientation collections without depending on frame 0 alone. Under
+    ``strict`` or ``stretch``, uses frame 0.
+    """
+    if resize_policy != "crop" or len(paths) <= 2:
+        return 0
+    ratios = []
+    for index, path in enumerate(paths):
+        width, height = _oriented_size_wh(path, apply_exif=apply_exif)
+        ratios.append((width / height, index))
+    ratios.sort()
+    mid = len(ratios) // 2
+    if len(ratios) % 2 == 1:
+        return ratios[mid][1]
+    # On an even count, prefer the side containing frame 0 (closest to frame 0).
+    low_r, low_i = ratios[mid - 1]
+    high_r, high_i = ratios[mid]
+    first_r = next(r for r, i in ratios if i == 0)
+    return low_i if abs(low_r - first_r) <= abs(high_r - first_r) else high_i
+
+
 def load_image_sequence(
     paths: Sequence[str | Path],
     *,
     long_side: int = 512,
     patch_size: int = 16,
-    resize_policy: ResizePolicy = "strict",
+    resize_policy: ResizePolicy = "crop",
+    principal_points: Sequence[tuple[float, float] | None] | None = None,
+    apply_exif: bool = True,
+    size_hw: tuple[int, int] | None = None,
 ) -> ImageSequence:
-    """Load EXIF-oriented RGB images and preserve their resize transforms.
+    """Load RGB images and preserve their crop/resize transforms.
 
-    All frames use the first frame's inference grid. By default oriented
-    source aspect ratios must match to within 1%; use ``"stretch"`` to
-    explicitly allow different ratios. Frame order follows ``paths``.
+    By default (``resize_policy="crop"``) images are EXIF-transposed
+    (``apply_exif=True``), center-cropped to match a shared patch-aligned
+    inference grid (preserving square pixels ``fx == fy`` and using the median
+    oriented aspect ratio on mixed collections, tie-broken toward frame 0), and
+    resized with Lanczos downscaling (bicubic when upscaling).
+    Pass ``size_hw=(height, width)`` to specify the inference grid explicitly.
+    Use ``resize_policy="strict"`` to reject oriented source aspect ratios
+    differing by more than 1% from the first image, or ``"stretch"`` to resize
+    without aspect cropping.
+
+    When calibrated principal points ``(cx, cy)`` in oriented source pixel
+    coordinates are known (for example on benchmarks with off-center sensors),
+    pass ``principal_points`` to crop each image symmetrically around its
+    principal point before resizing. Frame order follows ``paths``.
     """
     from PIL import Image, ImageOps
 
     if not paths:
         raise ValueError("no images given")
-    if resize_policy not in ("strict", "stretch"):
-        raise ValueError("resize_policy must be 'strict' or 'stretch'.")
+    if resize_policy not in ("crop", "strict", "stretch"):
+        raise ValueError(
+            "resize_policy must be 'crop', 'strict', or 'stretch'."
+        )
+    if principal_points is not None and len(principal_points) != len(paths):
+        raise ValueError(
+            f"principal_points length ({len(principal_points)}) must match "
+            f"paths length ({len(paths)})."
+        )
+    resolved_paths = [Path(path) for path in paths]
+    if size_hw is not None:
+        if len(size_hw) != 2:
+            raise ValueError("size_hw must be a (height, width) pair.")
+        patch_size = positive_int(patch_size, "patch_size")
+        out_h = positive_int(size_hw[0], "size_hw[0]")
+        out_w = positive_int(size_hw[1], "size_hw[1]")
+        if out_h % patch_size or out_w % patch_size:
+            raise ValueError("size_hw entries must be multiples of patch_size.")
+        target_hw: tuple[int, int] | None = (out_h, out_w)
+    else:
+        ref_idx = _select_reference_index(
+            resolved_paths, resize_policy=resize_policy, apply_exif=apply_exif
+        )
+        ref_w, ref_h = _oriented_size_wh(
+            resolved_paths[ref_idx], apply_exif=apply_exif
+        )
+        ref_pp = None if principal_points is None else principal_points[ref_idx]
+        ref_box = _crop_box(
+            ref_w,
+            ref_h,
+            (ref_h, ref_w),
+            resize_policy="stretch",
+            principal_point=ref_pp,
+        )
+        target_hw = inference_size_hw(
+            ref_box[3] - ref_box[1],
+            ref_box[2] - ref_box[0],
+            long_side=long_side,
+            patch_size=patch_size,
+        )
+
     transforms = []
     frames = []
-    size_hw = None
-    for path in map(Path, paths):
+    first_ratio: float | None = None
+    for index, path in enumerate(resolved_paths):
+        pp = None if principal_points is None else principal_points[index]
         with Image.open(path) as source:
-            exif_orientation = source.getexif().get(274, 1)
-            image = ImageOps.exif_transpose(source).convert("RGB")
-            if size_hw is None:
-                ratio = image.width / image.height
-                size_hw = inference_size_hw(
-                    image.height,
-                    image.width,
-                    long_side=long_side,
-                    patch_size=patch_size,
-                )
+            exif_orientation = int(source.getexif().get(274, 1))
+            oriented = ImageOps.exif_transpose(source) if apply_exif else source
+            image = oriented.convert("RGB")
+            src_w, src_h = image.width, image.height
+            if first_ratio is None:
+                first_ratio = src_w / src_h
             elif resize_policy == "strict" and not math.isclose(
-                ratio, image.width / image.height, rel_tol=0.01
+                first_ratio, src_w / src_h, rel_tol=0.01
             ):
                 raise ValueError(
                     f"{path} differs in aspect ratio from the first image; "
-                    "prepare a common crop or set resize_policy='stretch'."
+                    "use resize_policy='crop' or 'stretch'."
                 )
+            box = _crop_box(
+                src_w,
+                src_h,
+                target_hw,
+                resize_policy=resize_policy,
+                principal_point=pp,
+            )
+            if box != (0, 0, src_w, src_h):
+                image = image.crop(box)
+            crop_w, crop_h = box[2] - box[0], box[3] - box[1]
+            out_h, out_w = target_hw
+            resample = (
+                Image.Resampling.LANCZOS
+                if (out_w < crop_w or out_h < crop_h)
+                else Image.Resampling.BICUBIC
+            )
+            image = image.resize((out_w, out_h), resample)
             transforms.append(
                 ImageTransform(
-                    path, (image.height, image.width), size_hw, exif_orientation
+                    path,
+                    (src_h, src_w),
+                    target_hw,
+                    exif_orientation,
+                    crop_box_xyxy=box,
+                    exif_applied=apply_exif,
                 )
-            )
-            image = image.resize(
-                (size_hw[1], size_hw[0]), Image.Resampling.BICUBIC
             )
             frames.append(np.asarray(image, dtype=np.float32) / 255.0)
     images = torch.from_numpy(np.stack(frames)).permute(0, 3, 1, 2).contiguous()
@@ -186,7 +439,10 @@ def load_images(
     *,
     long_side: int = 512,
     patch_size: int = 16,
-    resize_policy: ResizePolicy = "strict",
+    resize_policy: ResizePolicy = "crop",
+    principal_points: Sequence[tuple[float, float] | None] | None = None,
+    apply_exif: bool = True,
+    size_hw: tuple[int, int] | None = None,
 ) -> Tensor:
     """Load ``(V, 3, H, W)`` float RGB in [0, 1].
 
@@ -197,6 +453,9 @@ def load_images(
         long_side=long_side,
         patch_size=patch_size,
         resize_policy=resize_policy,
+        principal_points=principal_points,
+        apply_exif=apply_exif,
+        size_hw=size_hw,
     ).images
 
 
