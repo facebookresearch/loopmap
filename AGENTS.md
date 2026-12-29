@@ -2,7 +2,23 @@
 
 - Ask before any operation that changes GitHub/GHE state (push, PRs, comments) or creates local commits.
 - Use the `loopmap` environment (README, Installation); run `python -m pytest -m 'not cuda'` for CPU tests. Install `.[dev,colmap-test]` to include the real COLMAP reader and `.[demo]` for the interactive app.
-- `ruff check` and `ruff format --check` are read-only. The optional pre-commit hook (`pre-commit install` once, `pre-commit run --files <files>` to run manually) applies Ruff fixes and formatting using `ruff.toml`.
+
+## Ruff checks
+
+Before committing or submitting Python changes, use the Ruff version pinned in
+`pyproject.toml`. From the repository root, run:
+
+```sh
+ruff check loopmap demo scripts tests
+ruff format --check loopmap demo scripts tests
+```
+
+Fix any lint errors, run `ruff format` on files that need formatting, and rerun
+both checks. If you're submitting a stack, check each commit, not just the tip.
+
+The optional pre-commit hook applies Ruff fixes and formatting using
+`ruff.toml`. Run `pre-commit install` once to enable it, or run
+`pre-commit run --files <files>` manually.
 
 ## Repository layout
 
