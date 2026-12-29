@@ -619,6 +619,24 @@ details.allk .allk-count {
   .eff-bar-row { grid-template-columns: 1fr; gap: 4px; }
 }
 
+
+/* ---------- SLAM protocol toggle ---------- */
+.slam-proto-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px 14px; flex-wrap: wrap;
+  padding: 10px 0 12px; margin-bottom: 4px; border-bottom: 1px solid var(--border);
+}
+.slam-proto-left { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.slam-proto-label {
+  font: 600 12.5px var(--sans); color: var(--muted); text-transform: uppercase; letter-spacing: .05em;
+}
+.seg-sm { border-radius: 10px; padding: 2px; }
+.seg-sm button { font-size: 12.8px; padding: 5px 11px; border-radius: 8px; }
+@media (max-width: 760px) {
+  .slam-proto-bar { padding: 8px 0 10px; }
+  .slam-proto-left { width: 100%; }
+  .seg-sm { width: 100%; }
+}
+
 </style>
 <script>try{if(localStorage.getItem('loopmap-theme')==='dark')document.documentElement.classList.add('dark');}catch(e){}</script>
 <script src="qualitative/assets/lib/loopmap-viewer.js?v=r912" defer></script>
@@ -1045,8 +1063,19 @@ details.allk .allk-count {
     <p class="subtle-note" style="margin-top:8px;">Long-context reconstruction (15 datasets across view-count bands) and full collections (11 datasets with &le; 2,048 frames per scene). Rows are grouped into optimization-based SfM pipelines, learned baselines, and LoopMap; grey rows are unranked. Ranking per column: <span class="legend-chip cell-first">1st</span> <span class="legend-chip cell-second">2nd</span>.</p>
     </div>
     <div class="table-wrap" data-bpanel="slam" hidden>
-      <div class="table-wrap-inline full-scroll">
-      <table class="rtable rtable-full rtable-sticky"><thead>
+      <div class="slam-proto-bar">
+        <div class="slam-proto-left">
+          <span class="slam-proto-label">Scoring</span>
+          <div class="seg seg-sm" role="tablist" aria-label="SLAM scoring protocol">
+            <button type="button" role="tab" aria-selected="true" data-slam-toggle="all">All frames (linear interp.)</button>
+            <button type="button" role="tab" aria-selected="false" data-slam-toggle="keyframes">Keyframes only (no interp.)</button>
+          </div>
+        </div>
+        <span class="mono-pill" id="slam-proto-pill">Default &middot; AMB3R-SLAM protocol (100% GT frames)</span>
+      </div>
+      <div data-slam-view="all">
+        <div class="table-wrap-inline full-scroll">
+        <table class="rtable rtable-full rtable-sticky"><thead>
       <tr class="grp-row">
         <th rowspan="2">Method</th>
         <th colspan="3" class="grp-head">ATE [m] &darr;</th>
@@ -1061,9 +1090,31 @@ details.allk .allk-count {
         <th class="col-sep">LaMAR</th><th>CroCoDL</th>
         <th class="col-sep">ETH3D-SLAM</th><th>EuRoC</th>
       </tr>
-    </thead><tbody><tr><td>VGGT-&mu;</td><td>127.59</td><td>11.22</td><td>28.82</td><td class="col-sep">12.70</td><td>5.71</td><td class="col-sep">43.3</td><td>36.2</td><td class="col-sep">13.6</td><td>2.8</td><td class="col-sep">10.78</td></tr><tr><td>MetricTrail</td><td>14.27</td><td>2.25</td><td>33.70</td><td class="col-sep">8.75</td><td>9.81</td><td class="col-sep">89.2</td><td>81.4</td><td class="col-sep">24.4</td><td>0.6</td><td class="col-sep">8.22</td></tr><tr><td>Map2SLAM</td><td class="cell-second">7.47</td><td>2.54</td><td>4.55</td><td class="col-sep">3.82</td><td>3.87</td><td class="col-sep">64.9</td><td>67.5</td><td class="col-sep">22.0</td><td>6.9</td><td class="col-sep">6.22</td></tr><tr><td>AMB3R-SLAM (VGGT-&Omega;)</td><td>19.24</td><td>1.97</td><td>9.22</td><td class="col-sep">4.16</td><td>2.08</td><td class="col-sep">88.9</td><td>88.3</td><td class="col-sep">31.7</td><td>14.7</td><td class="col-sep">5.67</td></tr><tr><td>AMB3R-SLAM (DA3)</td><td>13.44</td><td>2.43</td><td>7.26</td><td class="cell-second col-sep">2.29</td><td class="cell-first">1.28</td><td class="col-sep">88.2</td><td>90.8</td><td class="col-sep">43.9</td><td>20.4</td><td class="col-sep">3.89</td></tr><tr><td>VidMap</td><td>29.59</td><td class="cell-first">0.11</td><td class="cell-first">1.25</td><td class="col-sep">3.63</td><td>5.76</td><td class="cell-first col-sep">92.9</td><td class="cell-second">93.5</td><td class="col-sep">35.9</td><td class="cell-first">42.7</td><td class="col-sep">3.89</td></tr><tr><td>Xtream</td><td>9.98</td><td>1.23</td><td>5.39</td><td class="col-sep">2.41</td><td>1.47</td><td class="col-sep">90.3</td><td>84.5</td><td class="col-sep">48.0</td><td>14.0</td><td class="cell-second col-sep">3.78</td></tr><tr class="mid-sep"><td>HorizonStream</td><td>17.78</td><td>15.33</td><td>25.33</td><td class="col-sep">3.76</td><td>6.20</td><td class="col-sep">65.9</td><td>64.4</td><td class="col-sep">5.7</td><td>0.3</td><td class="col-sep">9.33</td></tr><tr><td>LingBot-Map</td><td>28.49</td><td>8.28</td><td>28.66</td><td class="col-sep">4.41</td><td>4.59</td><td class="col-sep">30.5</td><td>35.4</td><td class="col-sep">18.9</td><td>3.5</td><td class="col-sep">10.00</td></tr><tr><td>LingBot-Map 2</td><td>18.77</td><td>3.58</td><td>16.54</td><td class="col-sep">3.69</td><td>3.75</td><td class="col-sep">55.3</td><td>65.3</td><td class="col-sep">21.4</td><td>5.9</td><td class="col-sep">7.67</td></tr><tr><td>&pi;<sup>4</sup></td><td>153.42</td><td>3.27</td><td>27.10</td><td class="col-sep">4.03</td><td>4.20</td><td class="col-sep">63.8</td><td>86.3</td><td class="cell-second col-sep">51.0</td><td>24.6</td><td class="col-sep">7.00</td></tr><tr><td>Solv3R</td><td>113.70</td><td>&mdash;</td><td>&mdash;</td><td class="col-sep">2.49</td><td>1.46</td><td class="col-sep">&mdash;</td><td>65.4</td><td class="col-sep">&mdash;</td><td>&mdash;</td><td class="col-sep">&mdash;</td></tr><tr class="gray-row mid-sep"><td><strong>LoopMap</strong> (<i>K</i>=1)</td><td>42.31</td><td>3.04</td><td>12.20</td><td class="col-sep">1.90</td><td>1.61</td><td class="col-sep">50.6</td><td>81.7</td><td class="col-sep">52.8</td><td>33.9</td><td class="col-sep">(5.11)</td></tr><tr class="gray-row"><td><strong>LoopMap</strong> (<i>K</i>=4)</td><td>4.67</td><td>0.33</td><td>2.74</td><td class="col-sep">1.43</td><td>1.27</td><td class="col-sep">88.4</td><td>95.9</td><td class="col-sep">59.7</td><td>41.1</td><td class="col-sep">(1.78)</td></tr><tr class="ours-row"><td><strong>LoopMap</strong> (adaptive)</td><td class="cell-first">3.85</td><td class="cell-second">0.24</td><td class="cell-second">2.83</td><td class="cell-first col-sep">1.47</td><td class="cell-second">1.31</td><td class="cell-second col-sep">90.5</td><td class="cell-first">96.1</td><td class="cell-first col-sep">59.5</td><td class="cell-second">40.6</td><td class="cell-first col-sep">1.56</td></tr><tr class="gray-row"><td><strong>LoopMap</strong> + BA</td><td>4.41</td><td>0.15</td><td>2.83</td><td class="col-sep">2.22</td><td>1.76</td><td class="col-sep">92.8</td><td>96.7</td><td class="col-sep">56.3</td><td>24.9</td><td class="col-sep">(1.67)</td></tr></tbody></table>
-    </div>
-    <p class="subtle-note" style="margin-top:8px;">Monocular SLAM across 9 benchmarks (up to 18K frames; zero SLAM-specific training for LoopMap). Mean rank averages across the 12 ranked complete methods. Rows are grouped into optimization-based/hybrid systems, pure feedforward baselines, and LoopMap; grey LoopMap variants are unranked, with swap-in mean ranks in parentheses. Ranking per column: <span class="legend-chip cell-first">1st</span> <span class="legend-chip cell-second">2nd</span>.</p>
+    </thead><tbody><tr><td>VGGT-&mu;</td><td>127.59</td><td>11.22</td><td>28.82</td><td class="col-sep">12.70</td><td>5.71</td><td class="col-sep">43.3</td><td>36.2</td><td class="col-sep">13.6</td><td>2.8</td><td class="col-sep">10.78</td></tr><tr><td>MetricTrail</td><td>14.27</td><td>2.25</td><td>33.70</td><td class="col-sep">8.75</td><td>9.81</td><td class="col-sep">89.2</td><td>81.4</td><td class="col-sep">24.4</td><td>0.6</td><td class="col-sep">8.22</td></tr><tr><td>Map2SLAM</td><td class="cell-second">7.47</td><td>2.54</td><td>4.55</td><td class="col-sep">3.82</td><td>3.87</td><td class="col-sep">64.9</td><td>67.5</td><td class="col-sep">22.0</td><td>6.9</td><td class="col-sep">6.22</td></tr><tr><td>AMB3R-SLAM (VGGT-&Omega;)</td><td>19.24</td><td>1.97</td><td>9.22</td><td class="col-sep">4.16</td><td>2.08</td><td class="col-sep">88.9</td><td>88.3</td><td class="col-sep">31.7</td><td>14.7</td><td class="col-sep">5.67</td></tr><tr><td>AMB3R-SLAM (DA3)</td><td>13.44</td><td>2.43</td><td>7.26</td><td class="cell-second col-sep">2.29</td><td class="cell-first">1.28</td><td class="col-sep">88.2</td><td>90.8</td><td class="col-sep">43.9</td><td>20.4</td><td class="col-sep">3.89</td></tr><tr><td>VidMap (keyframes)</td><td>29.59</td><td class="cell-first">0.11</td><td class="cell-first">1.25</td><td class="col-sep">3.63</td><td>5.76</td><td class="cell-first col-sep">92.9</td><td class="cell-second">93.5</td><td class="col-sep">35.9</td><td class="cell-first">42.7</td><td class="col-sep">3.89</td></tr><tr class="gray-row"><td>VidMap (every-frame)</td><td>21.69</td><td>2.37</td><td>5.67</td><td class="col-sep">2.36</td><td>3.15</td><td class="col-sep">92.7</td><td>95.6</td><td class="col-sep">75.5</td><td>42.3</td><td class="col-sep">(3.44)</td></tr><tr><td>Xtream</td><td>9.98</td><td>1.23</td><td>5.39</td><td class="col-sep">2.41</td><td>1.47</td><td class="col-sep">90.3</td><td>84.5</td><td class="col-sep">48.0</td><td>14.0</td><td class="cell-second col-sep">3.78</td></tr><tr class="mid-sep"><td>HorizonStream</td><td>17.78</td><td>15.33</td><td>25.33</td><td class="col-sep">3.76</td><td>6.20</td><td class="col-sep">65.9</td><td>64.4</td><td class="col-sep">5.7</td><td>0.3</td><td class="col-sep">9.33</td></tr><tr><td>LingBot-Map</td><td>28.49</td><td>8.28</td><td>28.66</td><td class="col-sep">4.41</td><td>4.59</td><td class="col-sep">30.5</td><td>35.4</td><td class="col-sep">18.9</td><td>3.5</td><td class="col-sep">10.00</td></tr><tr><td>LingBot-Map 2</td><td>18.77</td><td>3.58</td><td>16.54</td><td class="col-sep">3.69</td><td>3.75</td><td class="col-sep">55.3</td><td>65.3</td><td class="col-sep">21.4</td><td>5.9</td><td class="col-sep">7.67</td></tr><tr><td>&pi;<sup>4</sup></td><td>153.42</td><td>3.27</td><td>27.10</td><td class="col-sep">4.03</td><td>4.20</td><td class="col-sep">63.8</td><td>86.3</td><td class="cell-second col-sep">51.0</td><td>24.6</td><td class="col-sep">7.00</td></tr><tr><td>Solv3R</td><td>113.70</td><td>&mdash;</td><td>&mdash;</td><td class="col-sep">2.49</td><td>1.46</td><td class="col-sep">&mdash;</td><td>65.4</td><td class="col-sep">&mdash;</td><td>&mdash;</td><td class="col-sep">&mdash;</td></tr><tr class="gray-row mid-sep"><td><strong>LoopMap</strong> (<i>K</i>=1)</td><td>42.31</td><td>3.04</td><td>12.20</td><td class="col-sep">1.90</td><td>1.61</td><td class="col-sep">50.6</td><td>81.7</td><td class="col-sep">52.8</td><td>33.9</td><td class="col-sep">(5.11)</td></tr><tr class="gray-row"><td><strong>LoopMap</strong> (<i>K</i>=4)</td><td>4.67</td><td>0.33</td><td>2.74</td><td class="col-sep">1.43</td><td>1.27</td><td class="col-sep">88.4</td><td>95.9</td><td class="col-sep">59.7</td><td>41.1</td><td class="col-sep">(1.78)</td></tr><tr class="ours-row"><td><strong>LoopMap</strong> (adaptive)</td><td class="cell-first">3.85</td><td class="cell-second">0.24</td><td class="cell-second">2.83</td><td class="cell-first col-sep">1.47</td><td class="cell-second">1.31</td><td class="cell-second col-sep">90.5</td><td class="cell-first">96.1</td><td class="cell-first col-sep">59.5</td><td class="cell-second">40.6</td><td class="cell-first col-sep">1.56</td></tr><tr class="gray-row"><td><strong>LoopMap</strong> + BA</td><td>4.41</td><td>0.15</td><td>2.83</td><td class="col-sep">2.22</td><td>1.76</td><td class="col-sep">92.8</td><td>96.7</td><td class="col-sep">56.3</td><td>24.9</td><td class="col-sep">(1.67)</td></tr></tbody></table>
+        </div>
+        <p class="subtle-note" style="margin-top:8px;">Monocular SLAM across 9 benchmarks (up to 18K frames; zero SLAM-specific training for LoopMap) under the default AMB3R-SLAM protocol, scoring all ground-truth frames with linear interpolation between keyframes (VidMap) or temporally strided frames (&pi;<sup>4</sup>, LoopMap). Mean rank averages across the 12 ranked complete methods. Rows are grouped into optimization-based/hybrid systems, pure feedforward baselines, and LoopMap; grey variants (VidMap every-frame, which forces every input frame as a keyframe with 3-sequence fixed-intrinsics calibration fallback and no 24&thinsp;h limit, and LoopMap <i>K</i>=1/<i>K</i>=4/+BA) are unranked, with swap-in mean ranks in parentheses. Ranking per column: <span class="legend-chip cell-first">1st</span> <span class="legend-chip cell-second">2nd</span>.</p>
+      </div>
+      <div data-slam-view="keyframes" hidden>
+        <div class="table-wrap-inline full-scroll">
+        <table class="rtable rtable-full rtable-sticky"><thead>
+      <tr class="grp-row">
+        <th rowspan="2">Method</th>
+        <th colspan="3" class="grp-head">ATE [m] &darr;</th>
+        <th colspan="2" class="grp-head col-sep">ATE [cm] &darr;</th>
+        <th colspan="2" class="grp-head col-sep">W-AUC@10&nbsp;m &uarr;</th>
+        <th colspan="2" class="grp-head col-sep">AUC@5&nbsp;cm &uarr;</th>
+        <th rowspan="2" class="col-sep">Mean Rank &darr;</th>
+      </tr>
+      <tr>
+        <th>KITTI</th><th>Oxford Spires</th><th>VBR</th>
+        <th class="col-sep">TUM RGB-D</th><th>Bonn</th>
+        <th class="col-sep">LaMAR</th><th>CroCoDL</th>
+        <th class="col-sep">ETH3D-SLAM</th><th>EuRoC</th>
+      </tr>
+    </thead><tbody><tr><td>VGGT-&mu;</td><td>127.59</td><td>11.22</td><td>28.82</td><td class="col-sep">12.70</td><td>5.71</td><td class="col-sep">43.3</td><td>36.2</td><td class="col-sep">13.6</td><td>2.8</td><td class="col-sep">10.89</td></tr><tr><td>MetricTrail</td><td>14.27</td><td>2.25</td><td>33.70</td><td class="col-sep">8.75</td><td>9.81</td><td class="col-sep">89.2</td><td>81.4</td><td class="col-sep">24.4</td><td>0.6</td><td class="col-sep">8.22</td></tr><tr><td>Map2SLAM</td><td class="cell-second">7.47</td><td>2.54</td><td>4.55</td><td class="col-sep">3.82</td><td>3.87</td><td class="col-sep">64.9</td><td>67.5</td><td class="col-sep">22.0</td><td>6.9</td><td class="col-sep">6.22</td></tr><tr><td>AMB3R-SLAM (VGGT-&Omega;)</td><td>19.24</td><td>1.97</td><td>9.22</td><td class="col-sep">4.16</td><td>2.08</td><td class="col-sep">88.9</td><td>88.3</td><td class="col-sep">31.7</td><td>14.7</td><td class="col-sep">5.67</td></tr><tr><td>AMB3R-SLAM (DA3)</td><td>13.44</td><td>2.43</td><td>7.26</td><td class="cell-second col-sep">2.29</td><td class="cell-first">1.28</td><td class="col-sep">88.2</td><td>90.8</td><td class="col-sep">43.9</td><td>20.4</td><td class="col-sep">4.00</td></tr><tr><td>VidMap (keyframes)</td><td>30.99</td><td class="cell-first">0.11</td><td class="cell-first">1.21</td><td class="col-sep">2.85</td><td>4.57</td><td class="cell-first col-sep">92.9</td><td class="cell-second">95.7</td><td class="cell-first col-sep">75.2</td><td class="cell-first">61.9</td><td class="cell-second col-sep">3.22</td></tr><tr class="gray-row"><td>VidMap (every-frame)</td><td>21.69</td><td>2.37</td><td>5.67</td><td class="col-sep">2.36</td><td>3.15</td><td class="col-sep">92.7</td><td>95.6</td><td class="col-sep">75.5</td><td>42.3</td><td class="col-sep">(3.44)</td></tr><tr><td>Xtream</td><td>9.98</td><td>1.23</td><td>5.39</td><td class="col-sep">2.41</td><td>1.47</td><td class="col-sep">90.3</td><td>84.5</td><td class="col-sep">48.0</td><td>14.0</td><td class="col-sep">3.89</td></tr><tr class="mid-sep"><td>HorizonStream</td><td>17.78</td><td>15.33</td><td>25.33</td><td class="col-sep">3.76</td><td>6.20</td><td class="col-sep">65.9</td><td>64.4</td><td class="col-sep">5.7</td><td>0.3</td><td class="col-sep">9.33</td></tr><tr><td>LingBot-Map</td><td>28.49</td><td>8.28</td><td>28.66</td><td class="col-sep">4.41</td><td>4.59</td><td class="col-sep">30.5</td><td>35.4</td><td class="col-sep">18.9</td><td>3.5</td><td class="col-sep">10.11</td></tr><tr><td>LingBot-Map 2</td><td>18.77</td><td>3.58</td><td>16.54</td><td class="col-sep">3.69</td><td>3.75</td><td class="col-sep">55.3</td><td>65.3</td><td class="col-sep">21.4</td><td>5.9</td><td class="col-sep">7.67</td></tr><tr><td>&pi;<sup>4</sup></td><td>153.45</td><td>3.27</td><td>27.12</td><td class="col-sep">4.03</td><td>4.20</td><td class="col-sep">64.3</td><td>86.3</td><td class="col-sep">51.0</td><td>24.5</td><td class="col-sep">7.11</td></tr><tr><td>Solv3R</td><td>113.70</td><td>&mdash;</td><td>&mdash;</td><td class="col-sep">2.49</td><td>1.46</td><td class="col-sep">&mdash;</td><td>65.4</td><td class="col-sep">&mdash;</td><td>&mdash;</td><td class="col-sep">&mdash;</td></tr><tr class="gray-row mid-sep"><td><strong>LoopMap</strong> (<i>K</i>=1)</td><td>42.31</td><td>3.05</td><td>12.24</td><td class="col-sep">1.90</td><td>1.61</td><td class="col-sep">50.6</td><td>81.7</td><td class="col-sep">52.8</td><td>33.9</td><td class="col-sep">(5.22)</td></tr><tr class="gray-row"><td><strong>LoopMap</strong> (<i>K</i>=4)</td><td>4.67</td><td>0.33</td><td>2.75</td><td class="col-sep">1.43</td><td>1.27</td><td class="col-sep">88.3</td><td>95.9</td><td class="col-sep">59.7</td><td>41.1</td><td class="col-sep">(1.89)</td></tr><tr class="ours-row"><td><strong>LoopMap</strong> (adaptive)</td><td class="cell-first">3.85</td><td class="cell-second">0.24</td><td class="cell-second">2.90</td><td class="cell-first col-sep">1.47</td><td class="cell-second">1.31</td><td class="cell-second col-sep">90.4</td><td class="cell-first">96.1</td><td class="cell-second col-sep">59.5</td><td class="cell-second">40.6</td><td class="cell-first col-sep">1.67</td></tr><tr class="gray-row"><td><strong>LoopMap</strong> + BA</td><td>4.41</td><td>0.15</td><td>2.90</td><td class="col-sep">2.22</td><td>1.76</td><td class="col-sep">92.7</td><td>96.7</td><td class="col-sep">56.3</td><td>24.9</td><td class="col-sep">(1.78)</td></tr></tbody></table>
+        </div>
+        <p class="subtle-note" style="margin-top:8px;">Keyframes-only variant (paper Appendix Tab.&nbsp;16): each method is evaluated strictly on its directly estimated frames without linear interpolation&mdash;VidMap (keyframes) on its registered keyframes (23.3% of GT frames overall; 100% on LaMAR, where GT frames are forced keyframes), VidMap (every-frame) with every frame forced as a keyframe (100% of GT frames registered), &pi;<sup>4</sup> on its processed strided frames (52.0% of GT frames; strided on 36/226 sequences &gt; 2,048 frames), LoopMap variants on their processed strided frames (73.2% of GT frames; stride-2 on 23/226 sequences &gt; 2.0M patches), and all remaining methods on 100% of GT frames (every frame directly estimated without linear interpolation). Trajectory alignment is fitted on each method&rsquo;s evaluated frame subset. Mean rank averages across the 12 ranked complete methods; grey variants are unranked, with swap-in mean ranks in parentheses. Ranking per column: <span class="legend-chip cell-first">1st</span> <span class="legend-chip cell-second">2nd</span>.</p>
+      </div>
     </div>
     <div class="table-wrap" data-bpanel="nvs" hidden>
       <div class="table-wrap-inline full-scroll">
@@ -1275,6 +1326,28 @@ details.allk .allk-count {
       document.querySelectorAll('[data-epanel]').forEach(function (p) {
         p.hidden = p.getAttribute('data-epanel') !== key;
       });
+    });
+  });
+
+
+  // 4b. SLAM protocol toggle (All frames with linear interpolation vs. Keyframes only)
+  var slamPillText = {
+    all: 'Default \u00b7 AMB3R-SLAM protocol (100% GT frames)',
+    keyframes: 'No linear interp. \u00b7 VidMap 23.3%, \u03c0\u2074 52.0%, LoopMap 73.2%, others 100%'
+  };
+  function activateSlamProtocol(mode) {
+    document.querySelectorAll('[data-slam-toggle]').forEach(function (btn) {
+      btn.setAttribute('aria-selected', String(btn.getAttribute('data-slam-toggle') === mode));
+    });
+    document.querySelectorAll('[data-slam-view]').forEach(function (view) {
+      view.hidden = view.getAttribute('data-slam-view') !== mode;
+    });
+    var pill = document.getElementById('slam-proto-pill');
+    if (pill && slamPillText[mode]) pill.textContent = slamPillText[mode];
+  }
+  document.querySelectorAll('[data-slam-toggle]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      activateSlamProtocol(btn.getAttribute('data-slam-toggle'));
     });
   });
 
