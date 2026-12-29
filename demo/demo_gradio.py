@@ -1021,6 +1021,21 @@ def export_result(
     return f'<a href="{url}" download="{filename}">Download {filename}</a>'
 
 
+def _reconstruction_inputs(run: Path) -> list[Path]:
+    import gradio as gr
+
+    paths, video = sequence_source(run)
+    if not paths and video is not None:
+        with _run_lock(run):
+            paths, video = sequence_source(run)
+            if not paths and video is not None:
+                _extract_sampled_video_frames(video, run / "images", 1.0)
+                paths, _ = sequence_source(run)
+    if not paths:
+        raise gr.Error("Upload images or a video first.")
+    return paths
+
+
 def reconstruct(
     run_dir: str,
     max_steps: float,
@@ -1042,15 +1057,7 @@ def reconstruct(
     import gradio as gr
 
     run = _resolve_run_dir(run_dir)
-    paths, video = sequence_source(run)
-    if not paths and video is not None:
-        with _run_lock(run):
-            paths, video = sequence_source(run)
-            if not paths and video is not None:
-                _extract_sampled_video_frames(video, run / "images", 1.0)
-                paths, _ = sequence_source(run)
-    if not paths:
-        raise gr.Error("Upload images or a video first.")
+    paths = _reconstruction_inputs(run)
     max_steps = int(max_steps)
     decode_steps = requested_steps(decode_text, decode_all, 1, max_steps)
 
