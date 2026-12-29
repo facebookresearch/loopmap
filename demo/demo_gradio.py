@@ -62,14 +62,21 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, cast
 from urllib.parse import quote
 
 import numpy as np
 import torch
 
 from loopmap.cli._arguments import add_schedule_arguments
-from loopmap.inference import LoopMapper, inference_size_hw, load_images
+from loopmap.inference import (
+    LoopMapper,
+    LoopResult,
+    LoopState,
+    Reconstruction,
+    inference_size_hw,
+    load_images,
+)
 from loopmap.models._device import (
     default_device,
     device_empty_cache,
@@ -1638,49 +1645,28 @@ def save_pass(result: Path, name: str, reconstruction, template: dict) -> None:
     _atomic_savez(result / f"{name}.npz", **extras, **reconstruction.to_numpy())
 
 
-def continue_loop(
-    result_dir: str,
-    more_passes: float,
-    show_cameras: bool,
-    mask_sky: bool,
-    filter_black: bool,
-    filter_white: bool,
-    filter_edges: bool,
-    decode_all: bool = False,
-):
-    """Run ``more_passes`` further passes of the shown run's loop from its kept
-    state (Reconstruction or SLAM mode) and show the new last pass.
+class _ResumeResult(NamedTuple):
+    continued: LoopResult | SlamResult
+    loop: LoopResult
+    state: LoopState | None
+    initial_stop: Reconstruction | None
+    initial_slam: tuple[np.ndarray, np.ndarray, int] | None
+    elapsed: float
 
-    K_stop stays where the rule fired; if it had not fired, it moves to where it
-    fires now or to the new last pass. A run whose state is not kept (evicted,
-    or the server restarted) is first recomputed to where it stopped, from the
-    images saved with it; the passes are the same. In SLAM mode every frame's
-    trajectory is interpolated for the new passes. With ``decode_all`` every
-    new pass is decoded and saved, not only the last one.
-    """
+
+def _resume_loop(
+    result: Path,
+    result_dir: str,
+    summary: dict,
+    template: dict[str, np.ndarray],
+    trajectory: dict[str, np.ndarray] | None,
+    done: int,
+    total: int,
+    decode_all: bool,
+) -> _ResumeResult:
     import gradio as gr
 
-    if not result_dir:
-        raise gr.Error("Reconstruct first, then continue the loop.")
-    result = _resolve_run_dir(result_dir)
-    if not (result / "summary.json").exists():
-        raise gr.Error("Reconstruct first, then continue the loop.")
-    more_passes = int(more_passes or 0)
-    if more_passes < 1:
-        raise gr.Error("Run at least one more pass.")
-    summary = json.loads((result / "summary.json").read_text(encoding="utf-8"))
-    slam = (result / "trajectory.npz").exists()
-    done = int(summary["executed_steps"])
-    total = done + more_passes
-    with np.load(result / "K_stop.npz") as arrays:
-        template = {
-            key: arrays[key]
-            for key in ("images", "frames", "keyframes")
-            if key in arrays.files
-        }
-    if slam:
-        with np.load(result / "trajectory.npz") as arrays:
-            trajectory = {key: arrays[key] for key in arrays.files}
+    slam = trajectory is not None
 
     # Runs saved before accelerated inference existed lack "accelerate" in
     # summary.json; default those legacy runs to "off" so recomputation uses
@@ -1694,7 +1680,7 @@ def continue_loop(
     def refine(
         images, *, max_steps, decode_steps, adaptive_stopping=None, resume=None
     ):
-        if slam:
+        if trajectory is not None:
             return run_keyframe_slam(
                 model,
                 images,
@@ -1768,20 +1754,124 @@ def continue_loop(
         text = _strip_paths(str(error), ARGS.workdir, result)
         raise gr.Error(f"Could not continue the loop: {text}") from error
     elapsed = time.perf_counter() - started
+    return _ResumeResult(
+        continued=continued,
+        loop=loop,
+        state=state,
+        initial_stop=initial_stop,
+        initial_slam=initial_slam,
+        elapsed=elapsed,
+    )
+
+
+def _save_continued_trajectory(
+    result: Path,
+    trajectory: dict[str, np.ndarray],
+    continued: SlamResult,
+    new_steps: list[int],
+    new_stop: int | None,
+    old_stop_step: int,
+    target: Reconstruction | None,
+    initial_stop: Reconstruction | None,
+    initial_slam: tuple[np.ndarray, np.ndarray, int] | None,
+) -> Path:
+    for step in new_steps:
+        trajectory[f"camera_to_world_K{step}"] = continued.trajectories[step]
+    if new_stop is not None:
+        old_key = f"camera_to_world_K{old_stop_step}"
+        trajectory.setdefault(old_key, trajectory["camera_to_world"])
+        if target is initial_stop and initial_slam is not None:
+            stop_c2w, stop_intr, stop_traj_step = initial_slam
+            trajectory["camera_to_world"] = stop_c2w
+            trajectory["intrinsics"] = stop_intr
+            trajectory["trajectory_step"] = np.array(stop_traj_step)
+        else:
+            trajectory["camera_to_world"] = continued.camera_to_world
+            trajectory["intrinsics"] = continued.intrinsics
+            trajectory["trajectory_step"] = np.array(continued.trajectory_step)
+        trajectory["stop_step"] = np.array(new_stop)
+    _atomic_savez(result / "trajectory.npz", **trajectory)
+    tum = result / "trajectory_tum.txt"
+    _atomic_write_tum(
+        tum, trajectory["camera_to_world"], trajectory["timestamps"]
+    )
+    return tum
+
+
+def continue_loop(
+    result_dir: str,
+    more_passes: float,
+    show_cameras: bool,
+    mask_sky: bool,
+    filter_black: bool,
+    filter_white: bool,
+    filter_edges: bool,
+    decode_all: bool = False,
+):
+    """Run ``more_passes`` further passes of the shown run's loop from its kept
+    state (Reconstruction or SLAM mode) and show the new last pass.
+
+    K_stop stays where the rule fired; if it had not fired, it moves to where it
+    fires now or to the new last pass. A run whose state is not kept (evicted,
+    or the server restarted) is first recomputed to where it stopped, from the
+    images saved with it; the passes are the same. In SLAM mode every frame's
+    trajectory is interpolated for the new passes. With ``decode_all`` every
+    new pass is decoded and saved, not only the last one.
+    """
+    import gradio as gr
+
+    if not result_dir:
+        raise gr.Error("Reconstruct first, then continue the loop.")
+    result = _resolve_run_dir(result_dir)
+    if not (result / "summary.json").exists():
+        raise gr.Error("Reconstruct first, then continue the loop.")
+    more_passes = int(more_passes or 0)
+    if more_passes < 1:
+        raise gr.Error("Run at least one more pass.")
+    summary = json.loads((result / "summary.json").read_text(encoding="utf-8"))
+    slam = (result / "trajectory.npz").exists()
+    done = int(summary["executed_steps"])
+    total = done + more_passes
+    with np.load(result / "K_stop.npz") as arrays:
+        template = {
+            key: arrays[key]
+            for key in ("images", "frames", "keyframes")
+            if key in arrays.files
+        }
+    trajectory = None
+    if slam:
+        with np.load(result / "trajectory.npz") as arrays:
+            trajectory = {key: arrays[key] for key in arrays.files}
+
+    resumed = _resume_loop(
+        result,
+        result_dir,
+        summary,
+        template,
+        trajectory,
+        done,
+        total,
+        decode_all,
+    )
 
     new_steps = list(range(done + 1, total + 1)) if decode_all else [total]
     old_stop_step = int(summary["stop_step"])
     new_stop = None  # the pass K_stop moves to, if it moves
     target = None
     if not summary["stopped"]:
-        target = loop.primary or (
-            initial_stop if initial_stop is not None else loop.latest
+        target = resumed.loop.primary or (
+            resumed.initial_stop
+            if resumed.initial_stop is not None
+            else resumed.loop.latest
         )
         new_stop = int(target.refinement_steps)
     effective_stop = new_stop if new_stop is not None else old_stop_step
     shown = f"K{total}"
     tum = None
-    with _run_lock(result):
+
+    def save_reconstructions(
+        shown: str, loop: LoopResult, target: Reconstruction | None
+    ) -> str:
         for step in new_steps:
             if step == effective_stop:
                 continue
@@ -1797,47 +1887,39 @@ def continue_loop(
             (result / f"K{new_stop}.npz").unlink(missing_ok=True)
             if loop.stopped or new_stop == total:
                 shown = f"K_stop (pass {new_stop})"
-        if slam:
-            for step in new_steps:
-                trajectory[f"camera_to_world_K{step}"] = continued.trajectories[
-                    step
-                ]
-            if new_stop is not None:
-                old_key = f"camera_to_world_K{old_stop_step}"
-                trajectory.setdefault(old_key, trajectory["camera_to_world"])
-                if target is initial_stop and initial_slam is not None:
-                    stop_c2w, stop_intr, stop_traj_step = initial_slam
-                    trajectory["camera_to_world"] = stop_c2w
-                    trajectory["intrinsics"] = stop_intr
-                    trajectory["trajectory_step"] = np.array(stop_traj_step)
-                else:
-                    trajectory["camera_to_world"] = continued.camera_to_world
-                    trajectory["intrinsics"] = continued.intrinsics
-                    trajectory["trajectory_step"] = np.array(
-                        continued.trajectory_step
-                    )
-                trajectory["stop_step"] = np.array(new_stop)
-            _atomic_savez(result / "trajectory.npz", **trajectory)
-            tum = result / "trajectory_tum.txt"
-            _atomic_write_tum(
-                tum, trajectory["camera_to_world"], trajectory["timestamps"]
+        return shown
+
+    with _run_lock(result):
+        shown = save_reconstructions(shown, resumed.loop, target)
+        if trajectory is not None:
+            tum = _save_continued_trajectory(
+                result,
+                trajectory,
+                cast(SlamResult, resumed.continued),
+                new_steps,
+                new_stop,
+                old_stop_step,
+                target,
+                resumed.initial_stop,
+                resumed.initial_slam,
             )
         summary.update(
             max_steps=total,
             stop_step=effective_stop,
-            stopped=loop.stopped,
-            executed_steps=loop.executed_steps,
+            stopped=resumed.loop.stopped,
+            executed_steps=resumed.loop.executed_steps,
             decoded_steps=sorted(
                 set(summary.get("decoded_steps", []))
                 | set(new_steps)
                 | {effective_stop}
             ),
-            signals=loop.signals,
-            seconds=elapsed,
+            signals=resumed.loop.signals,
+            seconds=resumed.elapsed,
         )
         _write_summary(result / "summary.json", summary)
-    keep_state(str(result), loop.state)
-    del continued, loop, state, initial_stop, target
+    keep_state(str(result), resumed.loop.state)
+    elapsed = resumed.elapsed
+    del resumed, target
     gc.collect()
     device_empty_cache()
 
