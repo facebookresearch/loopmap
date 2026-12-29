@@ -37,6 +37,7 @@ loopmap-benchmark-memory = "loopmap.cli.benchmark_memory:main"
 [project.optional-dependencies]
 # Gradio demo (demo/demo_gradio.py).
 demo = ["gradio>=6", "trimesh", "onnxruntime"]
+rerun = ["rerun-sdk>=0.24.1", "pillow>=10.1"]
 dev = ["pytest", "pre-commit", "ruff==0.16.10", "trimesh"]
 colmap-test = ["pycolmap>=3.12"]
 mlx = ["mlx>=0.20"]
