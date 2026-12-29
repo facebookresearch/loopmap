@@ -14,7 +14,7 @@ from loopmap.models.accelerated import ACCELERATE_PRESETS
 from loopmap.models.memory_efficient_inference import MEMORY_EFFICIENT_PRESETS
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
-RESIZE_POLICIES = ("strict", "stretch")
+RESIZE_POLICIES = ("crop", "strict", "stretch")
 
 
 def add_schedule_arguments(parser: argparse.ArgumentParser) -> None:

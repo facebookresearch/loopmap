@@ -121,8 +121,8 @@ def main() -> None:
     parser.add_argument("--checkpoint", required=True, type=Path)
     parser.add_argument("--frames", type=positive_int, nargs="+", required=True)
     parser.add_argument("--iterations", type=positive_int, default=4)
-    parser.add_argument("--height", type=patch_multiple, default=416)
-    parser.add_argument("--width", type=patch_multiple, default=624)
+    parser.add_argument("--height", type=patch_multiple, default=336)
+    parser.add_argument("--width", type=patch_multiple, default=512)
     parser.add_argument(
         "--device",
         default=default_device(),

@@ -213,9 +213,12 @@ def _parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     )
     parser.add_argument(
         "--resize-policy",
-        choices=("strict", "stretch"),
-        default="strict",
-        help="strict rejects mixed aspect ratios; stretch resizes to view 0",
+        choices=("crop", "strict", "stretch"),
+        default="crop",
+        help=(
+            "crop center-crops to preserve square pixels (default); "
+            "strict rejects mixed aspect ratios; stretch resizes without crop"
+        ),
     )
     parser.add_argument(
         "--max-points",
@@ -463,6 +466,7 @@ def _load_keyframe_images(
                 keyframe_paths,
                 long_side=args.long_side,
                 resize_policy=args.resize_policy,
+                size_hw=(height, width),
             )
         else:
             with tempfile.TemporaryDirectory() as temporary:
@@ -473,6 +477,7 @@ def _load_keyframe_images(
                     keyframe_paths,
                     long_side=args.long_side,
                     resize_policy=args.resize_policy,
+                    size_hw=(height, width),
                 )
     except (OSError, ValueError) as error:
         parser.error(str(error))
