@@ -34,7 +34,10 @@ from loopmap.models.accelerated.config import (
     AcceleratedInference,
     AccelerateOptions,
 )
-from loopmap.models.adaptive_stopping import validated_decode_steps
+from loopmap.models.adaptive_stopping import (
+    AdaptiveStoppingConfig,
+    validated_decode_steps,
+)
 from loopmap.models.loopmap import (
     DEFAULT_CHECKPOINT_FILENAME,
     DEFAULT_HUB_REPO_ID,
@@ -125,6 +128,53 @@ def _mlx_latent_stopping_signal(
     val = cam_term + patch_term
     mx.eval(val)
     return float(val)
+
+
+class _MLXAdaptiveStopping:
+    """Single-batch adaptive stopping state for MLX refinement."""
+
+    def __init__(self, config: AdaptiveStoppingConfig) -> None:
+        self.config = config
+        self.consecutive_hits = 0
+        self.stopped = False
+        self.stop_step = config.max_steps
+        self.signals: list[float] = []
+        self.previous_latent: mx.array | None = None
+
+    def can_be_endpoint(self, step: int) -> bool:
+        return not self.stopped and (
+            step == self.config.max_steps
+            or (
+                step >= 2
+                and self.config.cutoff > 0.0
+                and (
+                    self.config.patience == 1
+                    or self.consecutive_hits + 1 >= self.config.patience
+                )
+            )
+        )
+
+    def update(
+        self, latent_state: mx.array, patch_token_start: int, step: int
+    ) -> bool:
+        newly_stopped = False
+        if self.previous_latent is not None and not self.stopped:
+            sig = _mlx_latent_stopping_signal(
+                self.previous_latent, latent_state, patch_token_start
+            )
+            self.signals.append(sig)
+            if sig < self.config.cutoff:
+                self.consecutive_hits += 1
+            else:
+                self.consecutive_hits = 0
+            if self.consecutive_hits >= self.config.patience:
+                self.stopped = True
+                newly_stopped = True
+                self.stop_step = step
+        self.previous_latent = latent_state
+        return newly_stopped or (
+            not self.stopped and step == self.config.max_steps
+        )
 
 
 def _infer_model_config_from_weights(
@@ -474,31 +524,15 @@ class MLXLoopMapper:
 
         x0 = self._encode_images(images_np, active_mem)
         latent_state: mx.array | None = None
-        previous_latent: mx.array | None = None
         session = MLXAcceleratedSession()
-
-        consecutive_hits = 0
-        stopped = False
-        stop_step = stop_cfg.max_steps
-        signals: list[float] = []
+        stopping = _MLXAdaptiveStopping(stop_cfg)
         reconstructions: dict[int, Reconstruction] = {}
         executed = 0
 
         for step in range(1, stop_cfg.max_steps + 1):
             executed = step
             session.step = step
-            can_be_endpoint = not stopped and (
-                step == stop_cfg.max_steps
-                or (
-                    step >= 2
-                    and stop_cfg.cutoff > 0.0
-                    and (
-                        stop_cfg.patience == 1
-                        or consecutive_hits + 1 >= stop_cfg.patience
-                    )
-                )
-            )
-            retain_dense = can_be_endpoint or step in decode_set
+            retain_dense = stopping.can_be_endpoint(step) or step in decode_set
             agg_in = (
                 x0
                 if latent_state is None
@@ -513,38 +547,22 @@ class MLXLoopMapper:
                 session=session,
             )
 
-            newly_stopped = False
-            if previous_latent is not None and not stopped:
-                sig = _mlx_latent_stopping_signal(
-                    previous_latent, latent_state, self.patch_token_start
-                )
-                signals.append(sig)
-                if sig < stop_cfg.cutoff:
-                    consecutive_hits += 1
-                else:
-                    consecutive_hits = 0
-                if consecutive_hits >= stop_cfg.patience:
-                    stopped = True
-                    newly_stopped = True
-                    stop_step = step
-            previous_latent = latent_state
-
-            takes_endpoint = newly_stopped or (
-                not stopped and step == stop_cfg.max_steps
+            takes_endpoint = stopping.update(
+                latent_state, self.patch_token_start, step
             )
             if takes_endpoint or step in decode_set:
                 reconstructions[step] = self._decode_step(
                     cached, num_frames, height, width, step
                 )
             del cached
-            if stopped and (not decode or step >= decode[-1]):
+            if stopping.stopped and (not decode or step >= decode[-1]):
                 break
 
         return LoopResult(
             reconstructions=reconstructions,
-            stop_step=stop_step,
-            stopped=stopped,
+            stop_step=stopping.stop_step,
+            stopped=stopping.stopped,
             executed_steps=executed,
-            signals=signals,
+            signals=stopping.signals,
             state=None,
         )
