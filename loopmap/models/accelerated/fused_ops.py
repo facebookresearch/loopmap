@@ -339,6 +339,7 @@ def _normalize_heads_kernel(
     HAS_ROPE: tl.constexpr,
     HAS_KEY_POSITION: tl.constexpr,
     HAS_KEYS: tl.constexpr,
+    PER_FRAME_ROPE: tl.constexpr,
 ):
     h = tl.program_id(1)
     rows = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
@@ -357,6 +358,9 @@ def _normalize_heads_kernel(
     if HAS_ROPE:
         patch = (rows + first_row) % rows_per_frame - num_prefix
         is_patch = (patch >= 0) & is_row
+        if PER_FRAME_ROPE:
+            frame = (rows + first_row) // rows_per_frame
+            patch = patch + frame * (rows_per_frame - num_prefix)
         rope_offset = tl.where(is_patch, patch, 0)[:, None] * D
         sin_low = tl.load(
             SIN + rope_offset + half_dims[None, :],
@@ -477,6 +481,7 @@ def normalize_heads(
         HAS_ROPE=rope is not None,
         HAS_KEY_POSITION=key_position is not None,
         HAS_KEYS=has_keys,
+        PER_FRAME_ROPE=rope is not None and sin.ndim == 3,
         num_warps=NUM_WARPS,
     )
 
